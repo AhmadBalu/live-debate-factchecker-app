@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Live Debate Fact Checker</title>
+<link rel="stylesheet" href="/static/app.css"/>
+<style>
+  .lobby{max-width:900px;margin:0 auto;padding:56px 22px 80px}
+  .steps{display:flex;gap:10px;align-items:center;color:var(--dim);font-size:12px;letter-spacing:.5px;text-transform:uppercase;margin-bottom:18px}
+  .steps b{color:var(--accent)}
+  .go{display:flex;gap:12px;margin-top:20px;flex-wrap:wrap}
+  .go .btn{padding:13px 22px;font-size:14px}
+  .kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line);border-bottom-width:2px;
+       border-radius:5px;padding:1px 5px;color:var(--muted);background:var(--panel)}
+  .warnbox{border:1px solid rgba(245,158,11,.35);background:rgba(245,158,11,.08);
+           border-radius:10px;padding:12px 14px;font-size:12.5px;color:#fcd34d;line-height:1.6;margin-top:16px}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand"><span class="dot"></span> Live Debate Fact Checker
+    <small>evidence on screen</small></div>
+  <div class="spacer"></div>
+  <span class="roomcode" id="ping">server</span>
+</div>
+
+<div class="lobby">
+  <div class="hero">
+    <div class="steps"><b>1</b> name the room &nbsp;→&nbsp; <b>2</b> open the console &nbsp;→&nbsp; <b>3</b> open the audience screen</div>
+    <h1>Check claims as they are spoken.</h1>
+    <p>Each speaker runs the operator console on their own phone or laptop. Claims are detected from
+       the live transcript, researched against real web sources, and pushed to a shared audience
+       screen within seconds. Every verdict carries the source it rests on.</p>
+  </div>
+
+  <div class="card">
+    <div class="grid2">
+      <div>
+        <label for="room">Room code</label>
+        <input id="room" type="text" placeholder="debate1" maxlength="40" autocomplete="off"/>
+        <div class="hint">Share this code. Anyone who opens the audience link sees the same screen.</div>
+      </div>
+      <div>
+        <label for="name">Operator name (optional)</label>
+        <input id="name" type="text" placeholder="e.g. Ahmad" maxlength="40" autocomplete="off"/>
+        <div class="hint">Only used to open your console. Claims are not attributed to anyone.</div>
+      </div>
+    </div>
+
+    <div class="go">
+      <button class="btn primary" id="openAnon">Console — no names →</button>
+      <button class="btn" id="openNamed">Console — with names →</button>
+      <button class="btn" id="openAud">Audience screen →</button>
+    </div>
+
+    <div class="rolecards">
+      <div class="rolecard">
+        <h3>🎙 No names</h3>
+        <p>Both debaters share one microphone. Claims are checked as they speak and the screen
+           shows verdicts only — nobody is credited. Best for a fast, hostile exchange.</p>
+      </div>
+      <div class="rolecard">
+        <h3>🏷 With names</h3>
+        <p>Same checking, but each claim is tagged to a speaker and the audience screen splits into
+           a column per debater. Switch speakers with the chips or the 1 / 2 keys.</p>
+      </div>
+      <div class="rolecard">
+        <h3>🖥 Audience screen</h3>
+        <p>For the projector or a second monitor. Read-only, large type, newest claim at the top.
+           No controls, so nobody can change what the room sees.</p>
+      </div>
+    </div>
+
+    <div class="warnbox">
+      Live speech recognition uses the browser engine and needs <b>Chrome, Edge, or Safari</b> over
+      <b>https</b> or <b>localhost</b>. If it is unavailable, the console falls back to typed input —
+      the verification pipeline is identical either way.
+    </div>
+  </div>
+</div>
+
+<script>
+const slug = s => (s||"").toLowerCase().trim().replace(/[^a-z0-9_-]+/g,"-").replace(/^-+|-+$/g,"").slice(0,40);
+const roomEl = document.getElementById("room");
+const nameEl = document.getElementById("name");
+roomEl.value = localStorage.getItem("fc.room") || "debate1";
+nameEl.value = localStorage.getItem("fc.name") || "";
+
+function target(){
+  const r = slug(roomEl.value) || "debate1";
+  localStorage.setItem("fc.room", r);
+  localStorage.setItem("fc.name", nameEl.value.trim());
+  return r;
+}
+document.getElementById("openAnon").onclick = () => {
+  const r = target();
+  location.href = `/op/${r}?name=${encodeURIComponent(nameEl.value.trim())}&mode=anon`;
+};
+document.getElementById("openNamed").onclick = () => {
+  const r = target();
+  location.href = `/op/${r}?name=${encodeURIComponent(nameEl.value.trim())}&mode=named`;
+};
+document.getElementById("openAud").onclick = () => {
+  const r = target();
+  window.open(`/screen/${r}`, "_blank");
+};
+[roomEl,nameEl].forEach(el => el.addEventListener("keydown", e => {
+  if (e.key === "Enter") document.getElementById("openAnon").click();
+}));
+
+fetch("/healthz").then(r=>r.json()).then(d=>{
+  document.getElementById("ping").textContent = "online";
+}).catch(()=>{ document.getElementById("ping").textContent = "offline"; });
+</script>
+</body>
+</html>

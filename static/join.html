@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Join · Live Debate Fact Checker</title>
+<link rel="stylesheet" href="/static/app.css"/>
+<style>
+  .join{max-width:520px;margin:0 auto;padding:44px 22px 70px}
+  .join h1{font-size:30px;margin:0 0 8px;letter-spacing:-.02em}
+  .join p{color:var(--muted);line-height:1.6;margin:0 0 26px;font-size:14px}
+  .roompill{display:inline-flex;align-items:center;gap:8px;font-family:var(--mono);
+            border:1px solid var(--line);background:var(--panel);border-radius:999px;
+            padding:6px 14px;font-size:13px;color:var(--accent);margin-bottom:22px}
+  .field{margin-bottom:16px}
+  .go{width:100%;padding:14px;font-size:15px;margin-top:6px}
+  .notes{margin-top:22px;font-size:12px;color:var(--dim);line-height:1.7}
+  .notes b{color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand"><span class="dot"></span> Join a room <small>cross-talk</small></div>
+</div>
+
+<div class="join">
+  <div class="roompill"><span id="dot" style="width:8px;height:8px;border-radius:50%;background:var(--ok)"></span>
+    Room <b id="roomName">debate</b></div>
+  <h1>Take the mic</h1>
+  <p>Each speaker runs their own console on their own phone or laptop. Both feed the same
+     audience screen, so you can talk over each other and every claim is still attributed
+     to whoever said it.</p>
+
+  <div class="card">
+    <div class="field">
+      <label for="name">Your name</label>
+      <input id="name" type="text" placeholder="e.g. Mohammed" maxlength="40" autocomplete="off"/>
+    </div>
+    <button class="btn primary go" id="go">Open my console →</button>
+  </div>
+
+  <div class="notes">
+    <b>For clean attribution:</b> use headphones or earbuds on each device. Two phones in the
+    same room will hear each other, and a sentence caught by both mics is credited to whoever
+    it reaches first.
+  </div>
+</div>
+
+<script>
+const ROOM = (location.pathname.split("/").pop() || "debate1").slice(0,40);
+document.getElementById("roomName").textContent = ROOM;
+const nameEl = document.getElementById("name");
+nameEl.value = localStorage.getItem("fc.name") || "";
+nameEl.focus();
+
+function go(){
+  const n = nameEl.value.trim();
+  if (!n){ nameEl.focus(); return; }
+  localStorage.setItem("fc.name", n);
+  localStorage.setItem("fc.room", ROOM);
+  location.href = `/op/${ROOM}?name=${encodeURIComponent(n)}`;
+}
+document.getElementById("go").onclick = go;
+nameEl.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+</script>
+</body>
+</html>

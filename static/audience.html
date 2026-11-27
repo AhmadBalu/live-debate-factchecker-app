@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Audience · Live Debate Fact Checker</title>
+<link rel="stylesheet" href="/static/app.css"/>
+</head>
+<body>
+<div class="screen">
+  <div class="topbar">
+    <div class="brand"><span class="dot"></span> Fact Check <small id="roomLabel">room</small></div>
+    <div class="spacer"></div>
+    <div class="stats">
+      <div><span>checked</span><b id="nChecked">0</b></div>
+      <div><span>refuted</span><b id="nRefuted" class="hot">0</b></div>
+    </div>
+    <div class="live" id="live"><span class="pulse"></span><span id="liveText">live</span></div>
+  </div>
+
+  <div class="stage">
+    <div id="primary">
+      <div class="idle">
+        <div class="bigword">Waiting for the first claim</div>
+        <p>Claims appear here the moment someone makes one, with the evidence that decides them.
+           Nothing is shown as false unless a source says so.</p>
+      </div>
+    </div>
+    <div class="smallstack" id="stack"></div>
+    <div id="cross" class="cross" style="display:none"></div>
+  </div>
+
+  <div class="foot">
+    <span>Every verdict is checked against live web sources and linked to the page it rests on.</span>
+    <span class="spacer" style="flex:1"></span>
+    <span class="mono" id="clock"></span>
+  </div>
+</div>
+
+<script>
+const ROOM = (location.pathname.split("/").pop() || "debate1").slice(0,40);
+document.getElementById("roomLabel").textContent = ROOM;
+
+const ICON = {SUPPORTED:"✓", REFUTED:"✕", UNVERIFIED:"?", CONFLICTING:"≠", CHECKING:"…", FAILED:"⚠", NOEVID:"⌕"};
+const WORD = {SUPPORTED:"Supported", REFUTED:"Refuted", UNVERIFIED:"Unverified", CONFLICTING:"Conflicting", FAILED:"Check failed", NOEVID:"No sources"};
+let items = new Map(), paused = false;
+let speakers = [], crossTalk = false;
+
+function speakerOf(name){
+  return speakers.find(s => s.name === name) || {name, color:"#38bdf8", speaking:false};
+}
+
+function colCard(it, sp){
+  const v = it.failed ? "FAILED" : (it.status === "checking" ? "CHECKING"
+      : (it.verdict || (it.evidence_state === "none" ? "NOEVID" : "CHECKING")));
+  const src = it.source_url
+    ? `<a href="${esc(it.source_url)}" target="_blank" rel="noopener">${esc(dom(it.source_url))}</a>`
+    : (it.status === "checking" ? `<span>searching…</span>` : "");
+  return `<div class="colcard ${v} ${it.newest ? "newest" : ""}">
+    <span class="badge ${v}"><span class="ic">${ICON[v]||"…"}</span>${WORD[v]||"Checking"}</span>
+    <p class="cq">“${esc(it.claim)}”</p>
+    ${it.explanation ? `<p class="cm">${esc(it.explanation)}</p>` : ""}
+    <div class="cf">${src}</div>
+  </div>`;
+}
+
+/* only give a column to someone who is talking or has a claim on screen —
+   an empty column for a silent debater is noise on a projector */
+function activeSpeakers(list){
+  return speakers.filter(sp =>
+    sp.speaking || list.some(i => i.speaker === sp.name));
+}
+
+function renderCross(list, active){
+  const shown = (active || activeSpeakers(list)).slice(0, 3);
+  const cols = shown.map(sp => {
+    const mine = list.filter(i => i.speaker === sp.name).slice(0, 2);
+    return `<div class="col">
+      <div class="colhead" style="color:${sp.color}">
+        <span class="sdot" style="background:${sp.color};animation:${sp.speaking ? "pulse 1.2s infinite" : "none"}"></span>
+        ${esc(sp.name)}
+        ${sp.speaking ? '<span class="now"><span>speaking</span></span>' : ''}
+      </div>
+      ${mine.length ? mine.map((i, k) => colCard({...i, newest: k === 0}, sp)).join("")
+                    : '<div class="colwait">listening…</div>'}
+    </div>`;
+  }).join("");
+  return `<div class="cross" style="grid-template-columns:repeat(${shown.length},1fr)">${cols}</div>`;
+}
+
+let ws, retry = 0;
+function connect(){
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${ROOM}`);
+  ws.onopen = () => { retry = 0; live(true); };
+  ws.onclose = () => { live(false); setTimeout(connect, Math.min(10000, 600 * ++retry)); };
+  ws.onmessage = ev => handle(JSON.parse(ev.data));
+}
+function live(ok){
+  document.getElementById("live").classList.toggle("paused", !ok);
+  document.getElementById("liveText").textContent = ok ? "live" : "reconnecting";
+}
+function handle(m){
+  if (m.type === "state"){
+    (m.items||[]).forEach(i => items.set(i.id, i));
+    speakers = m.speakers || []; crossTalk = !!m.cross_talk; paint();
+  }
+  else if (m.type === "claim"){ const it = m.item || m; items.set(it.id, it); paint(); }
+  else if (m.type === "verdict"){
+    const it = items.get(m.id) || {id:m.id};
+    Object.assign(it, m.result || m, {status:"done"}); items.set(m.id, it); paint();
+  }
+  else if (m.type === "presence"){
+    speakers = m.speakers || [];
+    crossTalk = !!m.cross_talk;
+    paint();
+  }
+  else if (m.type === "retract"){ items.delete(m.id); paint(); }
+  else if (m.type === "clear"){ items.clear(); paint(); }
+}
+
+function esc(s){ return (s??"").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function dom(u){ try{ return new URL(u).hostname.replace(/^www\./,""); }catch(e){ return ""; } }
+function timeOf(ts){ return new Date(ts*1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"}); }
+
+function card(it, newest){
+  const v = it.failed ? "FAILED" : (it.status === "checking" ? "CHECKING"
+      : (it.verdict || (it.evidence_state === "none" ? "NOEVID" : "CHECKING")));
+  const src = it.source_url
+    ? `<a href="${esc(it.source_url)}" target="_blank" rel="noopener">${esc(dom(it.source_url))}</a>`
+    : (it.status === "checking" ? `<span>searching sources…</span>` : "");
+  return `<div class="big ${newest ? "newest" : ""} ${v}">
+    <div class="head">
+      <span class="badge ${v}"><span class="ic">${ICON[v]||"…"}</span>${WORD[v]||"Checking"}</span>
+      ${it.speaker ? `<span class="speaker">${esc(it.speaker)}</span>` : ""}
+      <span class="spacer"></span>
+      <span class="stamp">${timeOf(it.ts)}</span>
+    </div>
+    <p class="claim">“${esc(it.claim)}”</p>
+    ${it.explanation ? `<p class="why">${esc(it.explanation)}</p>` : ""}
+    <div class="src">${src}${it.source_count && it.source_count > 1 ? `<span>· ${it.source_count} sources checked</span>` : ""}</div>
+  </div>`;
+}
+
+function smallCard(it){
+  const v = it.failed ? "FAILED" : (it.status === "checking" ? "CHECKING"
+      : (it.verdict || (it.evidence_state === "none" ? "NOEVID" : "CHECKING")));
+  return `<div class="small ${it.speaker ? "" : "nospeaker"}">
+    ${it.speaker ? `<span class="speaker">${esc(it.speaker)}</span>` : ""}
+    <p class="claim">“${esc(it.claim)}”</p>
+    <span class="badge ${v}"><span class="ic">${ICON[v]||"…"}</span>${WORD[v]||"…"}</span>
+  </div>`;
+}
+
+function paint(){
+  const list = [...items.values()].sort((a,b) => b.ts - a.ts);
+  document.getElementById("nChecked").textContent = list.filter(i => i.status !== "checking").length;
+  document.getElementById("nRefuted").textContent = list.filter(i => i.verdict === "REFUTED").length;
+
+  const primary = document.getElementById("primary");
+  const stack = document.getElementById("stack");
+  const cross = document.getElementById("cross");
+
+  // two or more *active* speakers -> side-by-side board
+  const active = activeSpeakers(list);
+  if (crossTalk && active.length >= 2){
+    primary.style.display = "none";
+    stack.style.display = "none";
+    cross.style.display = "";
+    cross.innerHTML = renderCross(list, active);
+    return;
+  }
+
+  cross.style.display = "none";
+  primary.style.display = "";
+  stack.style.display = "";
+
+  if (!list.length){
+    primary.innerHTML = `<div class="idle">
+      <div class="bigword">Waiting for the first claim</div>
+      <p>Claims appear here the moment someone makes one, with the evidence that decides them.
+         Nothing is shown as false unless a source says so.</p></div>`;
+    stack.innerHTML = "";
+    return;
+  }
+  const [head, ...rest] = list;
+  primary.innerHTML = card(head, true);
+  stack.innerHTML = rest.slice(0, 3).map(smallCard).join("");
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key.toLowerCase() === "f" && !e.metaKey && !e.ctrlKey){
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+    else document.exitFullscreen?.();
+  }
+});
+setInterval(() => {
+  document.getElementById("clock").textContent = new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+}, 10000);
+document.getElementById("clock").textContent = new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+
+connect();
+paint();
+</script>
+</body>
+</html>

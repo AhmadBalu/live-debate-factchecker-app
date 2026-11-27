@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Operator · Live Debate Fact Checker</title>
+<link rel="stylesheet" href="/static/app.css"/>
+</head>
+<body class="console">
+<div class="topbar">
+  <div class="brand"><span class="dot"></span> Operator
+    <small id="roomLabel">debate</small></div>
+  <div class="spacer"></div>
+  <div id="peers" style="display:flex;gap:6px;align-items:center"></div>
+  <div class="live" id="live"><span class="pulse"></span><span id="liveText">connected</span></div>
+  <button class="btn ghost" id="copyAud">Copy audience link</button>
+  <button class="btn ghost" id="pauseBtn">Pause</button>
+  <button class="btn danger" id="clearBtn">Clear</button>
+</div>
+
+<div class="op">
+  <div class="pane left">
+    <h2>Listening</h2>
+
+    <div class="floorbar" id="namebar" style="display:none">
+      <span class="flabel">Speaker</span>
+      <div class="floorlist" id="floorList"></div>
+      <button class="btn ghost" id="addSpeaker" type="button">+ Speaker</button>
+      <span class="hint" style="margin-left:auto">
+        <span class="kbd">1</span><span class="kbd">2</span> switch speaker</span>
+    </div>
+
+    <div class="micbar">
+      <button class="mic" id="micBtn" aria-pressed="false">
+        <span class="ring"></span>
+        <span id="micLabel">Start microphone</span>
+        <span class="meter" id="meter" aria-hidden="true"></span>
+      </button>
+      <div class="field-inline">
+        <span>Language</span>
+        <select id="lang" style="max-width:145px">
+          <option value="en-US">English (US)</option>
+          <option value="en-GB">English (UK)</option>
+          <option value="ar-SA">العربية</option>
+        </select>
+      </div>
+      <span class="hint" style="margin:0;align-self:center">
+        <span class="kbd">Space</span> toggles mic</span>
+    </div>
+
+    <div class="transcript" id="transcript">
+      <div class="capwrap">
+        <div class="capwho">Live transcript</div>
+        <div class="captext" id="capText"><span class="capidle">Press <span class="kbd">Space</span>
+          to start. Both speakers are checked as they talk — no need to pause.</span></div>
+      </div>
+    </div>
+
+    <div class="manual">
+      <input type="text" id="manual" placeholder="Or type a statement and press Enter…" autocomplete="off"/>
+      <button class="btn" id="manualBtn">Check</button>
+    </div>
+    <div class="asrnote" id="asrNote">Speech recognition starts on the microphone button.</div>
+    <div class="statusline" id="statusline">
+      <span>segments <b>0</b></span><span class="sep"></span>
+      <span>claims <b>0</b></span><span class="sep"></span>
+      <span id="whyNone"></span>
+    </div>
+  </div>
+
+  <div class="pane right">
+    <h2>Checks <span id="count" style="color:var(--muted);font-weight:600"></span></h2>
+    <div class="checks" id="checks">
+      <div class="empty">Nothing checked yet.<br/>
+        Claims appear here the moment they are detected,<br/>each with the source it rests on.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ROOM = (location.pathname.split("/").pop() || "debate1").slice(0,40);
+const PARAMS = new URLSearchParams(location.search);
+// two modes, same pipeline: "anon" credits nobody, "named" tags each claim to a speaker
+const MODE = (PARAMS.get("mode") || "").toLowerCase() === "named" ? "named" : "anon";
+document.getElementById("roomLabel").textContent = ROOM;
+document.body.dataset.mode = MODE;
+
+const ICON = {SUPPORTED:"✓", REFUTED:"✕", UNVERIFIED:"?", CONFLICTING:"≠",
+              CHECKING:"…", FAILED:"⚠", NOEVID:"⌕"};
+const WORD = {SUPPORTED:"Supported", REFUTED:"Refuted", UNVERIFIED:"Unverified",
+              CONFLICTING:"Conflicting", FAILED:"Check failed", NOEVID:"No sources"};
+
+
+
+let items = new Map();
+let paused = false;
+let micOn = false;
+let rec = null;
+
+let heardCount = 0, foundCount = 0;
+
+/* ---------------------------------------------------------------- helpers */
+function esc(s){ return (s??"").replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function dom(u){ try{ return new URL(u).hostname.replace(/^www\./,""); }catch(e){ return ""; } }
+
+function bumpStatus(){
+  const b = document.querySelectorAll("#statusline b");
+  if (b[0]) b[0].textContent = heardCount;
+  if (b[1]) b[1].textContent = foundCount;
+}
+function setWhy(text, kind){
+  const el = document.getElementById("whyNone");
+  if (!el) return;
+  el.textContent = text || "";
+  el.style.color = kind === "ok" ? "var(--ok)"
+                 : kind === "warn" ? "var(--warn)" : "var(--dim)";
+}
+
+/* ------------------------------------------- named mode: who is speaking now */
+let roster = [], floor = "";
+
+function renderFloor(){
+  const box = document.getElementById("floorList");
+  if (!box) return;
+  box.innerHTML = roster.map((n, i) => `
+    <button class="fchip ${n === floor ? "on" : ""}" data-name="${esc(n)}" type="button">
+      <span class="fdot"></span>${esc(n)}<span class="fnum">${i + 1}</span>
+    </button>`).join("");
+  box.querySelectorAll(".fchip").forEach(b => b.onclick = () => setFloor(b.dataset.name));
+}
+
+async function setFloor(name){
+  if (!name) return;
+  floor = name;
+  localStorage.setItem("fc.floor." + ROOM, name);
+  renderFloor();
+  try{
+    await fetch("/api/floor", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({room: ROOM, speaker: name})});
+  }catch(e){}
+}
+
+function initNamed(){
+  const bar = document.getElementById("namebar");
+  if (!bar) return;
+  bar.style.display = "flex";
+  try{ roster = JSON.parse(localStorage.getItem("fc.roster." + ROOM) || "[]"); }catch(e){ roster = []; }
+  if (!Array.isArray(roster) || !roster.length){
+    const n1 = (PARAMS.get("name") || "").trim() || "Speaker 1";
+    roster = [n1, "Speaker 2"];
+  }
+  floor = localStorage.getItem("fc.floor." + ROOM) || roster[0];
+  if (!roster.includes(floor)) floor = roster[0];
+  renderFloor();
+  setFloor(floor);
+  document.getElementById("addSpeaker").onclick = () => {
+    const n = (prompt("Speaker name") || "").trim().slice(0, 40);
+    if (!n || roster.includes(n)) return;
+    roster.push(n);
+    localStorage.setItem("fc.roster." + ROOM, JSON.stringify(roster));
+    setFloor(n);
+  };
+}
+
+/* -------------------------------------------------------------- websocket */
+let ws, retry = 0;
+function connect(){
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/${ROOM}`);
+  ws.onopen = () => { retry = 0; setLive(true); };
+  ws.onclose = () => { setLive(false); setTimeout(connect, Math.min(8000, 500 * ++retry)); };
+  ws.onmessage = ev => handle(JSON.parse(ev.data));
+}
+function setLive(ok){
+  const l = document.getElementById("live");
+  l.classList.toggle("paused", !ok || paused);
+  document.getElementById("liveText").textContent =
+    !ok ? "reconnecting" : (paused ? "paused" : "live");
+}
+function handle(m){
+  if (m.type === "state"){
+    (m.items||[]).forEach(i => items.set(i.id, i));
+    render();
+  } else if (m.type === "claim"){
+    const it = m.item || m; items.set(it.id, it); render();
+  } else if (m.type === "verdict"){
+    const it = items.get(m.id) || {id:m.id};
+    Object.assign(it, m.result || m, {status:"done"});
+    items.set(m.id, it); render();
+  } else if (m.type === "retract"){
+    items.delete(m.id); render();
+  } else if (m.type === "clear"){
+    items.clear(); render();
+  } else if (m.type === "paused"){
+    paused = m.paused; applyPause();
+  }
+}
+
+/* ----------------------------------------------------------- checks panel */
+function render(){
+  const box = document.getElementById("checks");
+  const list = [...items.values()].sort((a,b) => b.ts - a.ts);
+  document.getElementById("count").textContent = list.length ? `(${list.length})` : "";
+  if (!list.length){
+    box.innerHTML = `<div class="empty">Nothing checked yet.<br/>
+      Claims appear here the moment they are detected,<br/>each with the source it rests on.</div>`;
+    return;
+  }
+  box.innerHTML = list.map(it => {
+    const v = it.failed ? "FAILED"
+      : (it.status === "checking" ? "CHECKING"
+      : (it.verdict || (it.evidence_state === "none" ? "NOEVID" : "CHECKING")));
+    const src = it.source_url
+      ? `<a class="dom" href="${esc(it.source_url)}" target="_blank" rel="noopener">${esc(dom(it.source_url))}</a>`
+      : "";
+    const extra = (it.evidence && it.evidence.length > 1)
+      ? `<button class="iconbtn" onclick="toggleSources('${it.id}')">+${it.evidence.length - 1} more</button>` : "";
+    return `<div class="check ${v}" id="c-${it.id}">
+      <div class="row">
+        <span class="badge ${v}"><span class="ic">${ICON[v]||"…"}</span>${WORD[v]||"Checking"}</span>
+        ${it.speaker ? `<span class="who">${esc(it.speaker)}</span>` : ""}
+        <span style="flex:1"></span>
+        ${it.latency_s ? `<span class="lat">${it.latency_s}s</span>` : `<span class="spin"></span>`}
+      </div>
+      <p class="claim">“${esc(it.claim)}”</p>
+      ${it.explanation ? `<p class="why">${esc(it.explanation)}</p>` : ""}
+      <div class="foot">${src}${extra}<span class="spacer"></span>
+        <button class="iconbtn" onclick="retract('${it.id}')">remove</button></div>
+      <div class="trace" id="src-${it.id}" style="display:none"></div>
+    </div>`;
+  }).join("");
+}
+
+window.toggleSources = id => {
+  const it = items.get(id); if (!it) return;
+  const el = document.getElementById("src-" + id); if (!el) return;
+  if (el.style.display === "none"){
+    el.style.display = "block";
+    el.innerHTML = (it.evidence||[]).map((e,i) =>
+      `${i+1}. <a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.title || dom(e.url))}</a>`).join("<br/>");
+  } else el.style.display = "none";
+};
+
+window.retract = async id => {
+  try{
+    await fetch("/api/retract", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({room: ROOM, id})});
+  }catch(e){}
+  items.delete(id); render();
+};
+
+/* ---------------------------------------------------------- live caption */
+/* Chrome only guarantees a *final* result at a pause, so the transcript is
+   rebuilt from the whole results list on every event. That grows mid-sentence,
+   which is what lets checking run without waiting for silence. */
+let sessionText = "", sentChars = 0, lastSendAt = 0;
+
+function paintCaption(){
+  const el = document.getElementById("capText");
+  if (!el) return;
+  el.innerHTML = esc(sessionText) || `<span class="capidle">Listening…</span>`;
+  const box = document.getElementById("transcript");
+  box.scrollTop = box.scrollHeight;
+}
+function resetCaption(){ sessionText = ""; sentChars = 0; lastSendAt = 0; paintCaption(); }
+
+function ingestResults(results){
+  let full = "";
+  for (let i = 0; i < results.length; i++){
+    const alt = results[i] && results[i][0];
+    const tx = alt && alt.transcript ? String(alt.transcript).trim() : "";
+    if (tx) full += (full ? " " : "") + tx;
+  }
+  full = full.replace(/\s+/g, " ").trim();
+  window.__lastHeard = Date.now();      // a gap here means the speaker paused
+  if (full.length >= sessionText.length) sessionText = full;   // never drop heard words
+  paintCaption();
+}
+
+/* ---------------- continuous checking: a sentence at a time ---------------- */
+const REASON = {
+  personal_narrative: "own account, not checkable",
+  unintelligible: "not understandable",
+  opinion: "value judgment, not a fact",
+  personal_attack: "personal attack, not a fact",
+  self_description: "about the speaker, not checkable",
+  question: "a question, not a claim",
+  greeting: "greeting",
+  procedural: "procedural",
+  too_short: "too short",
+  repaired: "checked as spoken",
+  no_reason_fallback: "checked as spoken"
+};
+
+function noteResult(d){
+  heardCount++;
+  if (d.paused){ setWhy("paused", "dim"); bumpStatus(); return; }
+  if (d.claims > 0){
+    foundCount += d.claims;
+    setWhy(`${d.claims} claim${d.claims > 1 ? "s" : ""} found`, "ok");
+  } else {
+    setWhy(REASON[d.reason] || "no factual claim", "warn");
+  }
+  bumpStatus();
+}
+
+async function sendSegment(text, ctx){
+  try{
+    const r = await fetch("/api/utterance", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(MODE === "named"
+        ? {room: ROOM, speaker: floor, text, context: ctx || ""}
+        : {room: ROOM, text, context: ctx || ""})});
+    const d = await r.json();
+    if (d.error){ setWhy("service error", "warn"); return; }
+    noteResult(d);
+  }catch(e){ setWhy("offline — retrying", "warn"); }
+}
+
+const TICK_MS = 350;   // how often we look for a pause or a sentence end
+const MIN_SENT = 20;      // ignore "Yes." / "Right." fragments
+const MAX_BUFFER = 260;   // a run-on with no punctuation still gets checked
+const PAUSE_MS = 900;     // a gap this long in the stream is a pause between phrases
+const CTX_CHARS = 240;    // preceding speech, sent separately for reference resolution
+
+function tickSend(force){
+  if (!micOn && !force) return;
+  const unsent = sessionText.slice(sentChars);
+  if (!unsent.trim()) return;
+
+  // 1. a complete sentence is the unit: cut AFTER the last . ? ! that ends a word
+  let cut = -1;
+  const re = /[.!?](?=\s|$)/g;
+  let m;
+  while ((m = re.exec(unsent)) !== null){
+    if (m.index + 1 >= MIN_SENT) cut = m.index + 1;
+  }
+
+  // 2. no punctuation yet: a long run-on is released at a clause boundary, and only
+  //    once it carries enough words to be a claim on its own
+  if (cut < 0 && unsent.length >= MAX_BUFFER){
+    const window = unsent.slice(0, MAX_BUFFER);
+    const stop = Math.max(window.lastIndexOf(", "), window.lastIndexOf(" and "),
+                          window.lastIndexOf(" but "), window.lastIndexOf(" so "));
+    if (stop >= 40) cut = stop + 1;
+    else {
+      const sp = window.lastIndexOf(" ");
+      cut = sp >= 40 ? sp : -1;
+    }
+  }
+
+  // 3. the speaker paused. Web Speech emits no punctuation at all, so without this a
+  //    continuous talker produces one segment per 260 characters - 30 to 60 seconds of
+  //    speech, which is exactly what "nothing is being checked" looks like
+  if (cut < 0 && !force && unsent.trim().length >= MIN_SENT
+      && Date.now() - (window.__lastHeard || 0) > PAUSE_MS){
+    cut = unsent.length;
+  }
+
+  // 4. stopping the mic flushes everything left as ONE segment - a half sentence
+  //    cannot be checked on its own ("India is" / "number one country")
+  if (cut < 0 && force && unsent.trim().length >= 12){
+    cut = unsent.length;
+  }
+  if (cut < 0) return;
+
+  // the segment is exactly the new text; the overlap lives in `context` instead,
+  // so a claim is never duplicated and never begins mid-sentence
+  const seg = unsent.slice(0, cut).trim();
+  const ctx = sessionText.slice(Math.max(0, sentChars - CTX_CHARS), sentChars).trim();
+  sentChars += cut;
+  lastSendAt = Date.now();
+  window.__lastHeard = Date.now();   // restart the pause clock at the cut, not before it
+  if (seg.length >= 8) sendSegment(seg, ctx);
+}
+setInterval(() => tickSend(false), TICK_MS);
+
+/* -------------------------------------------------------- microphone + meter */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let meterCtx=null, meterStream=null, meterRAF=null;
+const BARS = 12;
+
+function buildMeter(){
+  const m = document.getElementById("meter");
+  if (m && !m.children.length)
+    for (let i=0;i<BARS;i++) m.appendChild(document.createElement("i"));
+}
+async function startMeter(){
+  buildMeter();
+  try{
+    meterStream = await navigator.mediaDevices.getUserMedia({audio:true});
+    meterCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = meterCtx.createMediaStreamSource(meterStream);
+    const an = meterCtx.createAnalyser();
+    an.fftSize = 64; an.smoothingTimeConstant = .55;
+    src.connect(an);
+    const buf = new Uint8Array(an.frequencyBinCount);
+    const bars = [...document.getElementById("meter").children];
+    const tick = () => {
+      an.getByteFrequencyData(buf);
+      for (let i=0;i<bars.length;i++){
+        const v = (buf[Math.min(i+1, buf.length-1)] || 0) / 255;
+        bars[i].style.height = (3 + v * 17).toFixed(0) + "px";
+        bars[i].style.opacity = (0.3 + v * 0.7).toFixed(2);
+      }
+      meterRAF = requestAnimationFrame(tick);
+    };
+    tick();
+  }catch(e){ /* mic refused — meter stays flat */ }
+}
+function stopMeter(){
+  if (meterRAF) cancelAnimationFrame(meterRAF); meterRAF = null;
+  if (meterStream){ meterStream.getTracks().forEach(x => x.stop()); meterStream = null; }
+  if (meterCtx && meterCtx.state !== "closed"){ meterCtx.close(); meterCtx = null; }
+  document.querySelectorAll("#meter i").forEach(b => { b.style.height = "3px"; b.style.opacity = ".3"; });
+}
+
+function startMic(){
+  if (!SR){
+    document.getElementById("asrNote").textContent =
+      "This browser has no speech recognition. Use Chrome/Edge/Safari, or type below.";
+    document.getElementById("manual").focus();
+    return;
+  }
+  rec = new SR();
+  rec.lang = document.getElementById("lang").value;
+  rec.continuous = true;
+  rec.interimResults = true;
+  resetCaption();
+
+  rec.onresult = e => {
+    ingestResults(e.results);
+    document.getElementById("asrNote").textContent = "Listening — checking as you speak.";
+  };
+  rec.onerror = e => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed"){
+      micOn = false; applyMic();
+      document.getElementById("asrNote").textContent =
+        "Microphone permission denied. Allow it in the address bar, or type below.";
+    }
+  };
+  rec.onend = () => { if (micOn){ try{ rec.start(); }catch(e){} } };
+  try{ rec.start(); micOn = true; applyMic(); startMeter(); if (MODE === "named") setFloor(floor); }
+  catch(e){ document.getElementById("asrNote").textContent = "Could not start: " + e.message; }
+}
+
+function stopMic(){
+  if (micOn) tickSend(true);   // flush whatever was said in the last window
+  micOn = false;
+  stopMeter();
+  if (MODE === "named") fetch("/api/presence", {method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({room: ROOM, speaker: floor, speaking: false})}).catch(() => {});
+  try{ rec && rec.stop(); }catch(e){}
+  applyMic();
+}
+
+function applyMic(){
+  const b = document.getElementById("micBtn");
+  b.classList.toggle("on", micOn);
+  document.getElementById("micLabel").textContent = micOn ? "Listening" : "Start microphone";
+  b.setAttribute("aria-pressed", micOn ? "true" : "false");
+  if (!micOn) document.getElementById("asrNote").textContent = "Microphone stopped.";
+}
+
+/* --------------------------------------------------------------- controls */
+document.getElementById("micBtn").onclick = () => micOn ? stopMic() : startMic();
+
+document.getElementById("manualBtn").onclick = () => {
+  const el = document.getElementById("manual");
+  const t = el.value.trim(); if (!t) return;
+  setWhy("checking typed line…", "dim");
+  sendSegment(t);
+  el.value = "";
+};
+document.getElementById("manual").addEventListener("keydown", e => {
+  if (e.key === "Enter") document.getElementById("manualBtn").click();
+});
+
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (e.code === "Space"){ e.preventDefault(); micOn ? stopMic() : startMic(); return; }
+  if (MODE === "named"){
+    const n = parseInt(e.key, 10);
+    if (n >= 1 && n <= roster.length){ e.preventDefault(); setFloor(roster[n-1]); return; }
+  }
+  if (e.key.toLowerCase() === "c" && !e.metaKey && !e.ctrlKey) clearAll();
+});
+
+function applyPause(){
+  document.getElementById("pauseBtn").textContent = paused ? "Resume" : "Pause";
+  document.body.style.opacity = paused ? ".75" : "1";
+  setLive(true);
+}
+document.getElementById("pauseBtn").onclick = async () => {
+  const r = await fetch("/api/pause", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({room: ROOM})});
+  const d = await r.json(); paused = d.paused; applyPause();
+};
+async function clearAll(){
+  await fetch("/api/clear", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({room: ROOM})});
+  items.clear(); render();
+}
+document.getElementById("clearBtn").onclick = clearAll;
+
+document.getElementById("copyAud").onclick = async () => {
+  const url = `${location.origin}/screen/${ROOM}`;
+  try{ await navigator.clipboard.writeText(url); }
+  catch(e){ prompt("Audience link", url); }
+  const b = document.getElementById("copyAud");
+  b.textContent = "Copied ✓"; setTimeout(() => b.textContent = "Copy audience link", 1500);
+};
+
+/* ------------------------------------------------------------------- init */
+buildMeter();
+bumpStatus();
+if (MODE === "named") initNamed();
+connect();
+render();
+
+</script>
+</body>
+</html>
