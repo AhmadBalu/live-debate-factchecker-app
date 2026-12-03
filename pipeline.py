@@ -397,12 +397,33 @@ def is_fragment(text: str) -> bool:
 
 
 def plan_queries_fast(claim: str) -> list:
-    """Two queries from the sentence itself: keywords, and figures + subject."""
+    """Two queries from the sentence itself: the named things, and the gist.
+
+    Taking the first nine keywords silently dropped the second half of every
+    comparison -- "destruction in Gaza ... than Dresden" lost Dresden, so the search
+    never saw the thing being compared against. Proper nouns and figures anywhere in
+    the sentence now come first.
+    """
     words = [w.strip(".,;:!?\"'()") for w in claim.split()]
     keep = [w for w in words if w and w.lower() not in _STOP]
-    q1 = " ".join(keep[:9])
-    nums = [w for w in keep if re.search(r"\d", w)]
-    q2 = " ".join((nums + keep[:4])[:8])
+    if not keep:
+        return [claim[:120]]
+
+    # named entities and figures are the searchable part of a claim; keep the whole
+    # sentence's worth of them, not just the opening words
+    key = [w for w in keep if (w[:1].isupper() and w.lower() not in _STOP)
+           or re.search(r"\d", w)]
+    key = list(dict.fromkeys(key))[:8]
+
+    if len(key) >= 3:
+        q1 = " ".join(key)
+    else:
+        q1 = " ".join(keep[:9])
+
+    # second query: opening keywords plus the tail, so a comparison keeps both ends
+    tail = keep[-3:] if len(keep) > 6 else []
+    q2 = " ".join(dict.fromkeys(keep[:5] + tail))[:120]
+
     out = []
     for q in (q1, q2):
         if len(q) >= 4 and q.lower() not in {x.lower() for x in out}:
@@ -457,13 +478,35 @@ _VERDICT_CACHE: dict = {}
 VERDICT_TTL = 900
 
 
-def rewrite_claim(claim: str, context: str = "") -> str:
+# References that cannot be checked without the preceding speech. "the area" is the
+# one that actually bit us: "Over a million tons of aid has been flooded into the
+# area" searched the word "area" instead of Gaza, found unrelated aid stories, and
+# came back UNVERIFIED.
+_DEICTIC = re.compile(
+    r"\b(he|she|they|them|it|this|that|those|these|there|"
+    r"the (?:area|region|city|country|place|neighborhood|neighbourhood|town|"
+    r"village|border|zone|strip|site))\b", re.I)
+
+
+def _context_entity(ctx: str, claim: str = "") -> str:
+    """The most likely referent of a deictic: the name repeated most in the context."""
+    from collections import Counter as _C
+    words = re.findall(r"\b[A-Z][a-zA-Z\-]{2,}\b", ctx or "")
+    skip = {"The", "A", "An", "And", "But", "So", "We", "I", "He", "She", "They",
+            "It", "This", "That", "Mr", "Ms", "Dr", "In", "On", "At", "For"}
+    low_claim = (claim or "").lower()
+    cands = [w for w in words if w not in skip and w.lower() not in low_claim]
+    if not cands:
+        return ""
+    return _C(cands).most_common(1)[0][0]
+
+
+def rewrite_claim(claim: str, context: str = "", timeout: float = 5) -> str:
     """Make the claim stand alone. Returns the original on any failure."""
     key = (claim.strip(), (context or "")[-160:])
     if key in _REWRITE_CACHE:
         return _REWRITE_CACHE[key]
-    if not re.search(r"\b(he|she|they|them|it|this|that|those|the man|the speaker)\b",
-                     claim, re.I) and len(claim.split()) <= 22:
+    if not _DEICTIC.search(claim) and len(claim.split()) <= 22:
         # already short and self-contained: rewriting would only risk altering it
         _REWRITE_CACHE[key] = claim
         return claim
@@ -471,7 +514,7 @@ def rewrite_claim(claim: str, context: str = "") -> str:
         prompt = (REWRITE_PROMPT
                   .replace("{claim}", claim.replace('"', "'"))
                   .replace("{context}", (context or "")[-300:].replace('"', "'")))
-        data = _chat(EXTRACT_MODEL, prompt, max_tokens=90, timeout=5)
+        data = _chat(EXTRACT_MODEL, prompt, max_tokens=90, timeout=timeout)
         obj = _json_from(data["choices"][0]["message"].get("content") or "")
         out = str(obj.get("claim") or "").strip().strip('"')
         if not (12 <= len(out) <= 300):
@@ -703,12 +746,36 @@ def _online_fallback(claim: str) -> dict:
             "cost_usd": float((data.get("usage") or {}).get("cost", 0.0))}
 
 
+def _best_citation(evidence: list, explanation: str, claim: str) -> dict:
+    """Pick the page that actually carries the reasoning, not the model's index.
+
+    The verifier's supporting_source index was pointing at an unrelated page
+    ("Allies of World War II" as the citation for a Gaza-vs-Dresden verdict), which
+    makes a correct verdict look wrong on the card.
+    """
+    if not evidence:
+        return {}
+    et = set(research._tokens(explanation or ""))
+    ct = set(research._tokens(claim or ""))
+    best, best_score = evidence[0], -1.0
+    for e in evidence:
+        body = set(research._tokens((e.get("text") or e.get("passage") or "")[:1500]))
+        score = (len(body & et) + 0.5 * len(body & ct)
+                 + 0.2 * research._authority(e.get("url") or ""))
+        if score > best_score:
+            best, best_score = e, score
+    return best
+
+
 def _format_evidence(evidence: list) -> str:
     parts = []
     for i, e in enumerate(evidence, 1):
+        # research.py names the field "passage"; reading only "text" sent the model
+        # a title and a URL with no body for every single claim -- which is why
+        # "simple yes or no" claims kept coming back UNVERIFIED.
+        body = e.get("text") or e.get("passage") or e.get("snippet") or ""
         parts.append("[%d] %s (%s)\n%s" % (
-            i, e.get("title") or "untitled", e.get("url") or "",
-            (e.get("text") or "")[:900]))
+            i, e.get("title") or "untitled", e.get("url") or "", body[:900]))
     return "\n\n".join(parts)
 
 
@@ -781,9 +848,27 @@ def verify_claim(claim: str, deadline_s: float = 10.0, context: str = "") -> dic
         _extracted = extract_claims(claim, context)
         if _extracted:
             claim = _extracted[0]["claim"]
+
+    # A deictic ("the area", "there", "they") only means something relative to what
+    # was said before it. Resolve it BEFORE the query is built, otherwise the search
+    # runs on the word "area" instead of on Gaza and returns unrelated aid stories.
+    _ctx = (context or "").strip()
+    _entity = ""
+    if _ctx and _DEICTIC.search(claim):
+        try:
+            _resolved = rewrite_claim(claim, _ctx, timeout=2.2)
+        except Exception:
+            _resolved = ""
+        if _resolved and len(_resolved.strip()) >= 12 and _resolved.strip() != claim.strip():
+            claim = _resolved.strip()
+        else:
+            _entity = _context_entity(_ctx, claim)
+
     # rules first: building two queries from the sentence costs microseconds, while
     # asking the model costs ~0.9 s on every single check
     queries = plan_queries_fast(claim)
+    if _entity:
+        queries = [queries[0] + " " + _entity] + queries[1:]
 
     # rewriting runs alongside retrieval: the claim shown on screen gets cleaned up
     # without the search waiting for it
@@ -871,7 +956,13 @@ def verify_claim(claim: str, deadline_s: float = 10.0, context: str = "") -> dic
 
     # always, not only when the verdict looks weak: a content farm must never be the
     # citation on a card that says "Supported"
+    # The model's citation index points into the pre-filter list. If the page it
+    # rested on was self-published and is dropped here, the verdict has lost its
+    # support -- and citing whatever page is left (a Wikipedia article on an
+    # unrelated war, in the case that exposed this) is worse than saying UNVERIFIED.
+    _cited_dropped = bool(cited.get("url")) and research.is_junk(cited.get("url") or "")
     evidence = [e for e in evidence if not research.is_junk(e["url"])]
+    cited = _best_citation(evidence, expl, claim)
     if evidence:
         bundle["evidence"] = evidence
     clean = evidence
@@ -895,10 +986,33 @@ def verify_claim(claim: str, deadline_s: float = 10.0, context: str = "") -> dic
         except Exception:
             pass
 
-    if verdict in ("SUPPORTED", "REFUTED") and best_auth < 5 and len(clean) < 3:
+    # The gate judges the page the card will actually cite, not the best page in the
+    # bundle: four weak pages used to satisfy a "best authority" check while the
+    # citation itself was a blog. If the cited page is weak, one encyclopedic retry,
+    # then the honest answer is UNVERIFIED.
+    _need_better = (verdict in ("SUPPORTED", "REFUTED")
+                    and research._authority(cited.get("url") or "") < 5)
+    if _need_better:
+        try:
+            _extra = research.research(
+                claim, [q + " site:wikipedia.org" for q in queries[:1]],
+                max_pages=2, deadline_s=2.0)
+            seen = {e["url"] for e in clean}
+            clean = [e for e in (_extra.get("evidence") or []) if e["url"] not in seen] + clean
+            clean = [e for e in clean if not research.is_junk(e["url"])][:6]
+            evidence = clean
+            bundle["evidence"] = evidence
+            domains = {research._site(e["url"]) for e in evidence}
+            best_auth = _auth(domains)
+            cited = (max(evidence, key=lambda e: research._authority(e.get("url") or ""))
+                     if evidence else {})
+        except Exception:
+            pass
+
+    if verdict in ("SUPPORTED", "REFUTED") and research._authority(cited.get("url") or "") < 5:
         verdict = "UNVERIFIED"
-        note = ("No reliable source was found for this claim, only low-quality pages, "
-                "so it was not scored. " + (note or "")).strip()
+        expl = (expl + " The page carrying this claim is not a reliable source "
+                        "(a blog or an opinion column), so it was not scored.").strip()
 
     authoritative = any(research._authority("https://" + d) >= 8 for d in domains)
     single_source = len(domains) == 1 and best_auth < 6

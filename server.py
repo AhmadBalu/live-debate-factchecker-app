@@ -502,20 +502,41 @@ def _member(authorization: str, code: str):
 
 async def _verify_receipt(room_: "game_mod.Room", receipt: dict, text: str,
                           player: "game_mod.Player", context: str = "") -> None:
-    try:
-        res = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: pipeline.verify_claim(text, context=context))
-    except Exception as e:  # noqa: BLE001
-        receipt.update(status="failed", explanation=f"Check failed: {str(e)[:120]}")
+    """One receipt, three chances.
+
+    A single transport hiccup used to freeze the card at "Check failed", which
+    reads to the room as a broken product. The check is cheap and idempotent, so
+    retry with backoff before admitting defeat.
+    """
+    loop = asyncio.get_running_loop()
+    res = None
+    last_err = ""
+    for attempt in range(3):
+        try:
+            candidate = await loop.run_in_executor(
+                None, lambda: pipeline.verify_claim(text, context=context))
+            if candidate and not candidate.get("failed"):
+                res = candidate
+                break
+            last_err = (candidate or {}).get("explanation") or "empty result"
+        except Exception as e:  # noqa: BLE001
+            last_err = str(e)[:160]
+        if attempt < 2:
+            receipt["explanation"] = "Retrying the check…"
+            await asyncio.sleep(0.7 * (attempt + 1))
+
+    if res is None:
+        receipt.update(status="failed",
+                       explanation="The checker could not be reached on this one "
+                                   f"({last_err[:90]}). The claim is still on the board — "
+                                   "run it again if it matters.")
         return
+
     evidence = [e for e in (res.get("evidence") or []) if e.get("url")][:3]
     verdict = res.get("verdict")
     receipt["explanation"] = res.get("explanation") or ""
     receipt["sources"] = [{"url": e["url"], "title": e.get("title") or ""} for e in evidence]
-    if res.get("failed"):
-        receipt["status"] = "failed"
-        receipt["verdict"] = None
-    elif not evidence:
+    if not evidence:
         receipt["status"] = "done"
         receipt["verdict"] = "NO_SOURCES"
     else:

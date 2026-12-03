@@ -60,7 +60,11 @@ AUTHORITY = {
 JUNK = ("facebook.com", "x.com", "twitter.com", "instagram.com", "tiktok.com",
         "pinterest.", "quora.com", "reddit.com", "youtube.com", "medium.com",
         "wikihow.com", "blogspot.", "wordpress.com", "tumblr.com", "answers.com",
-        "thetoptens.com", "toptenz.net", "buzzfeed.com", "upworthy.com")
+        "thetoptens.com", "toptenz.net", "buzzfeed.com", "upworthy.com",
+        # self-published: anyone can post, so a Substack essay must never be the
+        # citation on a "Supported" card (it was, for a 165-million casualty claim)
+        "substack.com", "ghost.io", "hashnode.com", "dev.to", "notion.site",
+        "wixsite.com", "weebly.com", "blogger.com", "livejournal.com")
 
 # Content farms: recipe, quiz and "facts" sites rank by keyword, not by accuracy, and
 # they were producing confident SUPPORTED verdicts for invented claims.
@@ -229,6 +233,13 @@ def _site(url: str) -> str:
     return ".".join(parts[-2:]) if len(parts) >= 2 else _domain(url)
 
 
+# An opinion column is not evidence. Al Jazeera's news desk and its /opinions/ pages
+# scored the same, so a comment piece claiming "165 million killed" was accepted as
+# support for a contested casualty figure.
+_OPINION_PATH = re.compile(r"/(opinions?|comment|comments|editorial|editorials|"
+                           r"blogs?|voices?|op-?ed)/", re.I)
+
+
 def _authority(url: str) -> int:
     d = _domain(url)
     if is_junk(url):
@@ -238,6 +249,8 @@ def _authority(url: str) -> int:
         # dot boundary: "discovertodayinhistory.com" is not "history.com"
         if d == dom or d.endswith("." + dom):
             best = max(best, w)
+    if _OPINION_PATH.search(url or ""):
+        best = min(best, 2)
     if d.endswith(".gov") or ".gov." in d:
         best = max(best, 9)
     if d.endswith(".edu") or ".ac." in d:
@@ -277,11 +290,20 @@ def rank_candidates(cands: list[dict], claim: str) -> list[dict]:
         if key in seen or is_junk(c["url"]):
             continue
         seen.add(key)
-        tt = set(_tokens(c.get("title", ""))) | set(_tokens(c.get("snippet", "")))
-        shared = ct & tt
-        if not shared:
+        title_toks = set(_tokens(c.get("title", "")))
+        snip_toks = set(_tokens(c.get("snippet", "")))
+        shared_t = ct & title_toks
+        shared_s = ct & snip_toks
+        if not (shared_t or shared_s):
             continue
-        signal = sum(idf(t) for t in shared) / math.sqrt(len(ct))
+        # A title is the page's own summary of itself: "Worse than Dresden" is a far
+        # stronger signal than the same words buried in a snippet, and a rare claim
+        # term in the title is the strongest cue of all. Ranking on flat overlap let
+        # a generic UN report outrank every "Gaza vs Dresden" article.
+        signal = (2.0 * sum(idf(t) for t in shared_t)
+                  + sum(idf(t) for t in (shared_s - shared_t))) / math.sqrt(len(ct))
+        if any(idf(t) >= 1.0 for t in shared_t):
+            signal += 0.9
         if signal < 0.35:
             # matched only on ubiquitous words; this is not about the claim
             continue
