@@ -359,42 +359,119 @@ def _split_utterances(text: str, max_chars: int = 240) -> list[str]:
     return [o for o in out if len(o) >= 12]
 
 
+# Upload jobs live in memory: this is a test hook, not a feature with a database.
+_AUDIO_JOBS: dict[str, dict] = {}
+_AUDIO_DIR = Path("/tmp/fc_audio")
+_AUDIO_DIR.mkdir(exist_ok=True)
+
+
+def _split_audio(path: str, outdir: str) -> list[str]:
+    """Cut a long recording into 60 s pieces ffmpeg can hand to the transcriber."""
+    import subprocess
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-f", "segment", "-segment_time", "60",
+         "-c:a", "libmp3lame", "-b:a", "64k", "-y", os.path.join(outdir, "c%03d.mp3")],
+        check=True, timeout=900)
+    return sorted(str(p) for p in Path(outdir).glob("c*.mp3"))
+
+
+async def _run_audio_job(job_id: str, rid: str, path: str) -> None:
+    """Transcribe a whole recording chunk by chunk, feeding the room as it goes.
+
+    A debate recording is an hour long; sending it in one request would stall the
+    browser and hit Cloudflare's timeout. Each 60 s piece is transcribed, shown in
+    the live transcript, and checked exactly as live speech would be.
+    """
+    job = _AUDIO_JOBS[job_id]
+    loop = asyncio.get_running_loop()
+    outdir = str(_AUDIO_DIR / job_id)
+    Path(outdir).mkdir(parents=True, exist_ok=True)
+    try:
+        job["status"] = "splitting"
+        chunks = await loop.run_in_executor(None, _split_audio, path, outdir)
+        job["total"] = len(chunks)
+        job["status"] = "transcribing"
+        # transcribe several chunks at once -- a 90-minute debate is 90 chunks and each
+        # call takes ~15 s, but the results are still fed to the room in file order
+        sem = asyncio.Semaphore(4)
+
+        async def _tx(chunk: str) -> str:
+            async with sem:
+                try:
+                    out = await loop.run_in_executor(
+                        None, lambda: speech.transcribe(open(chunk, "rb").read()))
+                except Exception as e:  # noqa: BLE001
+                    job["errors"].append(str(e)[:120])
+                    out = ""
+                job["done"] += 1
+                return out
+
+        tasks = [asyncio.create_task(_tx(c)) for c in chunks]
+        context = ""
+        for i, task in enumerate(tasks, 1):
+            txt = (await task or "").strip()
+            if txt:
+                txt = txt.strip()
+                job["transcript"] = (job["transcript"] + " " + txt).strip()
+                for piece in _split_utterances(txt):
+                    try:
+                        res = await utterance(Utterance(room=rid, speaker="", text=piece,
+                                                        context=context))
+                        if isinstance(res, dict):
+                            job["claims"] += int(res.get("claims") or 0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    context = (context + " " + piece)[-600:]
+                await broadcast(rid, {"type": "raw", "text": txt})
+        job["status"] = "done"
+    except Exception as e:  # noqa: BLE001
+        job["status"] = "error"
+        job["error"] = str(e)[:200]
+    finally:
+        job["finished"] = True
+        for f in Path(outdir).glob("*"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        try:
+            os.rmdir(outdir)
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 @app.post("/api/audio/{rid}")
 async def audio_upload(rid: str, file: UploadFile = File(...)):
-    """Temporary testing hook: run a recorded clip through the same checks as live speech.
-
-    No microphone, no browser speech API -- upload a file, it is transcribed and then
-    fed through /api/utterance chunk by chunk, exactly as if it had been spoken.
-    """
+    """Temporary testing hook: run a recording through the same checks as live speech."""
     room_id = (rid or "debate").strip()[:64]
     raw = await file.read()
     if len(raw) < 2_000:
         return JSONResponse({"ok": False, "error": "file is empty or too short"}, status_code=400)
-    if len(raw) > 25 * 1024 * 1024:
-        return JSONResponse({"ok": False, "error": "file is over 25 MB"}, status_code=413)
+    if len(raw) > 300 * 1024 * 1024:
+        return JSONResponse({"ok": False, "error": "file is over 300 MB"}, status_code=413)
 
-    loop = asyncio.get_running_loop()
-    try:
-        text = await loop.run_in_executor(None, lambda: speech.transcribe(raw))
-    except Exception as e:  # noqa: BLE001
-        return JSONResponse({"ok": False, "error": "transcription failed: " + str(e)[:160]},
-                            status_code=502)
-    text = (text or "").strip()
-    if not text:
-        return JSONResponse({"ok": False, "error": "no speech found in that file"},
-                            status_code=422)
+    job_id = uuid.uuid4().hex[:10]
+    path = str(_AUDIO_DIR / f"{job_id}{Path(file.filename or 'a.mp3').suffix or '.mp3'}")
+    with open(path, "wb") as fh:
+        fh.write(raw)
 
-    chunks = _split_utterances(text)
-    claims = 0
-    context = ""
-    for ch in chunks:
-        res = await utterance(Utterance(room=room_id, speaker="", text=ch, context=context))
-        if isinstance(res, dict):
-            claims += int(res.get("claims") or 0)
-        context = (context + " " + ch)[-600:]
-        await asyncio.sleep(0.25)   # let the room breathe, same feel as live speech
+    _AUDIO_JOBS[job_id] = {"status": "queued", "done": 0, "total": 0, "transcript": "",
+                           "claims": 0, "errors": [], "error": "", "finished": False,
+                           "room": room_id, "name": file.filename or "clip"}
+    asyncio.create_task(_run_audio_job(job_id, room_id, path))
+    return {"ok": True, "job": job_id}
 
-    return {"ok": True, "transcript": text, "utterances": len(chunks), "claims": claims}
+
+@app.get("/api/audio/job/{job_id}")
+async def audio_job(job_id: str):
+    job = _AUDIO_JOBS.get(job_id)
+    if not job:
+        return JSONResponse({"ok": False, "error": "unknown job"}, status_code=404)
+    return {"ok": True, **{k: job[k] for k in
+                           ("status", "done", "total", "transcript", "claims", "error",
+                            "finished", "name")},
+            "errors": job["errors"][:3]}
 
 
 @app.post("/api/utterance")

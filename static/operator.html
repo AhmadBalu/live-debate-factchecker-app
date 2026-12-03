@@ -67,6 +67,15 @@
       <input type="file" id="audioFile" accept="audio/*,video/mp4,video/webm" style="display:none"/>
       <span class="hint" id="audioStatus">Runs a recorded clip through the checks. Temporary.</span>
     </div>
+    <div class="audio-player" id="audioPlayer" hidden>
+      <span class="ap-avatar" aria-hidden="true">🎧</span>
+      <button class="ap-play" id="apPlay" aria-label="Play clip">▶</button>
+      <div class="ap-mid">
+        <div class="ap-bar" id="apBar"><div class="ap-fill" id="apFill"></div></div>
+        <div class="ap-meta"><span id="apTime">0:00</span><span id="apName"></span></div>
+      </div>
+      <audio id="apAudio" preload="metadata"></audio>
+    </div>
     <div class="asrnote" id="asrNote">Speech recognition starts on the microphone button.</div>
     <div class="statusline" id="statusline">
       <span>segments <b>0</b></span><span class="sep"></span>
@@ -477,21 +486,75 @@ document.getElementById("micBtn").onclick = () => micOn ? stopMic() : startMic()
 (() => {
   const input = document.getElementById("audioFile");
   const status = document.getElementById("audioStatus");
+  const player = document.getElementById("audioPlayer");
+  const audio = document.getElementById("apAudio");
+  const playBtn = document.getElementById("apPlay");
+  const bar = document.getElementById("apBar");
+  const fill = document.getElementById("apFill");
+  const timeEl = document.getElementById("apTime");
+  const nameEl = document.getElementById("apName");
   if (!input) return;
+
+  const mmss = t => {
+    if (!isFinite(t)) return "0:00";
+    const m = Math.floor(t / 60), sec = Math.floor(t % 60);
+    return `${m}:${String(sec).padStart(2, "0")}`;
+  };
+
+  playBtn.addEventListener("click", () => {
+    if (audio.paused) { audio.play(); playBtn.textContent = "❚❚"; }
+    else { audio.pause(); playBtn.textContent = "▶"; }
+  });
+  audio.addEventListener("timeupdate", () => {
+    const d = audio.duration || 0;
+    fill.style.width = d ? `${(audio.currentTime / d) * 100}%` : "0%";
+    timeEl.textContent = `${mmss(audio.currentTime)} / ${mmss(d)}`;
+  });
+  audio.addEventListener("ended", () => { playBtn.textContent = "▶"; });
+  bar.addEventListener("click", e => {
+    const d = audio.duration || 0;
+    if (!d) return;
+    const r = bar.getBoundingClientRect();
+    audio.currentTime = ((e.clientX - r.left) / r.width) * d;
+  });
+
   input.addEventListener("change", async ev => {
     const f = ev.target.files && ev.target.files[0];
     if (!f) return;
     const rid = (location.pathname.split("/")[2] || "debate");
+    player.hidden = false;
+    nameEl.textContent = f.name;
+    audio.src = URL.createObjectURL(f);
+    fill.style.width = "0%";
+    timeEl.textContent = "0:00";
+    playBtn.textContent = "▶";
     status.textContent = `Transcribing ${f.name} (${(f.size/1024/1024).toFixed(1)} MB)…`;
     const fd = new FormData();
     fd.append("file", f, f.name);
     try {
+      // a test run should show only this clip's checks, not leftovers from before
+      await fetch("/api/clear", {method: "POST", headers: {"Content-Type": "application/json"},
+                                 body: JSON.stringify({room: rid})}).catch(() => {});
+      const capText = document.getElementById("capText");
+      if (capText) capText.textContent = "";
+
       const r = await fetch(`/api/audio/${encodeURIComponent(rid)}`, {method: "POST", body: fd});
       const j = await r.json();
-      if (j.ok) {
-        status.textContent = `${j.claims} claim(s) from ${j.utterances} segment(s): “${(j.transcript||"").slice(0,120)}…”`;
-      } else {
-        status.textContent = "Failed: " + (j.error || r.status);
+      if (!j.ok) { status.textContent = "Failed: " + (j.error || r.status); return; }
+
+      for (;;) {
+        await new Promise(res => setTimeout(res, 1500));
+        const p = await (await fetch(`/api/audio/job/${j.job}`)).json();
+        if (!p.ok) { status.textContent = "Lost the job: " + p.error; break; }
+        const prog = p.total ? ` ${p.done}/${p.total}` : "";
+        status.textContent = `${p.status}${prog} · ${p.claims} claim(s)` +
+          (p.errors && p.errors.length ? ` · ${p.errors[0]}` : "");
+        if (p.transcript && capText) capText.textContent = p.transcript.slice(-1200);
+        if (p.finished) {
+          status.textContent = (p.error ? "Failed: " + p.error
+            : `Done — ${p.claims} claim(s) from ${p.total} segment(s)`);
+          break;
+        }
       }
     } catch (err) {
       status.textContent = "Upload failed: " + err.message;
