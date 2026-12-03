@@ -501,10 +501,10 @@ def _member(authorization: str, code: str):
 
 
 async def _verify_receipt(room_: "game_mod.Room", receipt: dict, text: str,
-                          player: "game_mod.Player") -> None:
+                          player: "game_mod.Player", context: str = "") -> None:
     try:
         res = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: pipeline.verify_claim(text, context=""))
+            None, lambda: pipeline.verify_claim(text, context=context))
     except Exception as e:  # noqa: BLE001
         receipt.update(status="failed", explanation=f"Check failed: {str(e)[:120]}")
         return
@@ -591,8 +591,8 @@ async def game_act(code: str, a: GameAct, authorization: str = Header("")):
         try:
             state = game_mod.apply_action(
                 room_, me, a.action, body,
-                lambda receipt, text, player: asyncio.create_task(
-                    _verify_receipt(room_, receipt, text, player)))
+                lambda receipt, text, player, ctx="": asyncio.create_task(
+                    _verify_receipt(room_, receipt, text, player, ctx)))
         except game_mod.GameError as e:
             return JSONResponse({"detail": e.message}, status_code=e.status)
         return state
@@ -626,8 +626,8 @@ async def game_voice(code: str, request: Request,
             state = game_mod.apply_action(
                 room_, me, "phrase",
                 {"value": text, "turn": turn, "phraseId": phrase_id},
-                lambda receipt, txt, player: asyncio.create_task(
-                    _verify_receipt(room_, receipt, txt, player)))
+                lambda receipt, txt, player, ctx="": asyncio.create_task(
+                    _verify_receipt(room_, receipt, txt, player, ctx)))
         except game_mod.GameError as e:
             return JSONResponse({"detail": e.message, "text": text}, status_code=e.status)
     return {"text": text, "phraseId": phrase_id, "state": state}

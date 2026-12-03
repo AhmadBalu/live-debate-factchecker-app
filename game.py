@@ -320,13 +320,17 @@ def apply_action(room: Room, me: Player, action: str, body: dict,
             pid = str(body.get("phraseId") or uuid.uuid4().hex)[:64]
             if any(x["id"] == pid for x in turn["phrases"]):
                 return room.state(me)
+            # what the speaker said just before, so "so that's not..." resolves to
+            # the thing it refers to instead of being checked as a dangling fragment
+            context = " ".join(x["text"] for x in turn["phrases"])[-600:]
             turn["phrases"].append({"id": pid, "text": text})
             receipt = {"id": f"r{pid}", "name": me.name, "claim": text,
                        "status": "checking", "verdict": None,
                        "explanation": "", "sources": []}
             room.receipts.append(receipt)
-            launch_verify(receipt, text, me)
+            launch_verify(receipt, text, me, context)
             return room.state(me)
+
 
         if action == "discard":
             pid = str(body.get("phraseId") or "")
