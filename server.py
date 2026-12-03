@@ -365,6 +365,20 @@ _AUDIO_DIR = Path("/tmp/fc_audio")
 _AUDIO_DIR.mkdir(exist_ok=True)
 
 
+def _probe_duration(path: str) -> float:
+    """Exact clip length, so the player can be scrubbed even when the browser refuses
+    to read metadata for the format (mp3 in headless Chromium, for one)."""
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=60).stdout.strip()
+        return float(out)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def _split_audio(path: str, outdir: str) -> list[str]:
     """Cut a long recording into 60 s pieces ffmpeg can hand to the transcriber."""
     import subprocess
@@ -388,6 +402,7 @@ async def _run_audio_job(job_id: str, rid: str, path: str) -> None:
     Path(outdir).mkdir(parents=True, exist_ok=True)
     try:
         job["status"] = "splitting"
+        job["duration"] = await loop.run_in_executor(None, _probe_duration, path)
         chunks = await loop.run_in_executor(None, _split_audio, path, outdir)
         job["total"] = len(chunks)
         job["status"] = "transcribing"
@@ -422,6 +437,7 @@ async def _run_audio_job(job_id: str, rid: str, path: str) -> None:
                     except Exception:  # noqa: BLE001
                         pass
                     context = (context + " " + piece)[-600:]
+                job["segments"].append({"t": (i - 1) * 60, "text": txt})
                 await broadcast(rid, {"type": "raw", "text": txt})
         job["status"] = "done"
     except Exception as e:  # noqa: BLE001
@@ -457,7 +473,7 @@ async def audio_upload(rid: str, file: UploadFile = File(...)):
         fh.write(raw)
 
     _AUDIO_JOBS[job_id] = {"status": "queued", "done": 0, "total": 0, "transcript": "",
-                           "claims": 0, "errors": [], "error": "", "finished": False,
+                           "claims": 0, "errors": [], "error": "", "finished": False, "segments": [], "duration": 0.0,
                            "room": room_id, "name": file.filename or "clip"}
     asyncio.create_task(_run_audio_job(job_id, room_id, path))
     return {"ok": True, "job": job_id}
@@ -471,7 +487,8 @@ async def audio_job(job_id: str):
     return {"ok": True, **{k: job[k] for k in
                            ("status", "done", "total", "transcript", "claims", "error",
                             "finished", "name")},
-            "errors": job["errors"][:3]}
+            "errors": job["errors"][:3], "segments": job["segments"],
+            "duration": job.get("duration") or 0.0}
 
 
 @app.post("/api/utterance")

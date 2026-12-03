@@ -253,7 +253,13 @@ body.console .topbar{flex:none}
 .ap-play{background:none;border:none;color:var(--fg);font-size:15px;cursor:pointer;
   padding:0 4px;flex:none;line-height:1}
 .ap-mid{flex:1;min-width:0}
-.ap-bar{height:6px;border-radius:3px;background:rgba(255,255,255,.13);cursor:pointer;overflow:hidden}
+.ap-bar{position:relative;height:6px;border-radius:3px;background:rgba(255,255,255,.13);
+  cursor:pointer;touch-action:none}
+.ap-bar.scrubbing{cursor:grabbing}
+.ap-thumb{position:absolute;top:50%;left:0;width:11px;height:11px;margin-left:-5.5px;
+  border-radius:50%;background:#e5e7eb;box-shadow:0 0 0 2px rgba(0,0,0,.35);
+  transform:translateY(-50%);pointer-events:none;opacity:0;transition:opacity .15s}
+.audio-player:hover .ap-thumb,.ap-bar.scrubbing .ap-thumb{opacity:1}
 .ap-fill{height:100%;width:0;background:#38bdf8;border-radius:3px;transition:width .12s linear}
 .ap-meta{display:flex;justify-content:space-between;gap:10px;margin-top:5px;
   font-size:11px;color:var(--muted)}
