@@ -465,4 +465,145 @@ async def healthz():
     return {"ok": True, "rooms": len(ROOMS)}
 
 
+# =====================================================================
+# Mic Check — the studio game (static/game.*). The client renders
+# snapshots; game.py owns every seat, turn, vote and point.
+# =====================================================================
+import game as game_mod                                              # noqa: E402
+from fastapi import Header                                          # noqa: E402
+from fastapi.responses import RedirectResponse                      # noqa: E402
+
+
+class GameCreate(BaseModel):
+    name: str = "Debate room"
+    owner: str = "Host"
+    theme: str = "studio"
+
+
+class GameJoin(BaseModel):
+    name: str = "Guest"
+
+
+class GameAct(BaseModel):
+    action: str
+    value: Any = None
+    target: Any = None
+    turn: Any = None
+    phraseId: Any = None
+
+
+def _member(authorization: str, code: str):
+    """Resolve the bearer token to a player. Every game route needs a seat."""
+    room_ = game_mod.REGISTRY.get(code)
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    return room_, room_.by_token(token)
+
+
+async def _verify_receipt(room_: "game_mod.Room", receipt: dict, text: str,
+                          player: "game_mod.Player") -> None:
+    try:
+        res = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: pipeline.verify_claim(text, context=""))
+    except Exception as e:  # noqa: BLE001
+        receipt.update(status="failed", explanation=f"Check failed: {str(e)[:120]}")
+        return
+    evidence = [e for e in (res.get("evidence") or []) if e.get("url")][:3]
+    verdict = res.get("verdict")
+    receipt["explanation"] = res.get("explanation") or ""
+    receipt["sources"] = [{"url": e["url"], "title": e.get("title") or ""} for e in evidence]
+    if res.get("failed"):
+        receipt["status"] = "failed"
+        receipt["verdict"] = None
+    elif not evidence:
+        receipt["status"] = "done"
+        receipt["verdict"] = "NO_SOURCES"
+    else:
+        receipt["status"] = "done"
+        receipt["verdict"] = verdict or "UNVERIFIED"
+    if receipt.get("verdict") == "SUPPORTED":
+        player.points += 1
+
+
+@app.get("/studio")
+async def studio():
+    return FileResponse(STATIC / "game.html")
+
+
+@app.get("/room/{code}")
+async def game_room(code: str):
+    return FileResponse(STATIC / "game.html")
+
+
+@app.get("/game/config")
+async def game_config():
+    return {
+        "publicBaseUrl": "",          # blank: the client falls back to its origin
+        "wifiBaseUrl": "",
+        "httpsTestUrl": "",
+        "localVoice": False,          # no server-side speech model: typed + Web Speech
+        "verificationReady": True,
+        "guestGateway": False,
+    }
+
+
+@app.get("/game/qr")
+async def game_qr(url: str = ""):
+    """QR codes are drawn by a public service; nothing here needs a QR encoder."""
+    if not url.startswith(("http://", "https://")):
+        return JSONResponse({"detail": "url must be absolute"}, status_code=400)
+    from urllib.parse import quote
+    return RedirectResponse(
+        f"https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=8&data={quote(url, safe='')}",
+        status_code=307)
+
+
+@app.post("/game/create")
+async def game_create(c: GameCreate):
+    room_ = game_mod.REGISTRY.create(c.name, c.owner, c.theme)
+    me = room_.player(room_.owner)
+    return me.member(room_.code)
+
+
+@app.post("/game/{code}/join")
+async def game_join(code: str, j: GameJoin):
+    room_ = game_mod.REGISTRY.get(code)
+    name = (j.name or "").strip()[:32] or "Guest"
+    p = game_mod.Player(name)
+    room_.players[p.id] = p
+    return p.member(room_.code)
+
+
+@app.get("/game/{code}/state")
+async def game_state(code: str, authorization: str = Header("")):
+    room_, me = _member(authorization, code)
+    me.last_seen = time.time()
+    return room_.state(me)
+
+
+@app.post("/game/{code}/act")
+async def game_act(code: str, a: GameAct, authorization: str = Header("")):
+    async with game_mod.REGISTRY.lock:
+        room_, me = _member(authorization, code)
+        me.last_seen = time.time()
+        body = {"value": a.value, "target": a.target, "turn": a.turn,
+                "phraseId": a.phraseId}
+        try:
+            state = game_mod.apply_action(
+                room_, me, a.action, body,
+                lambda receipt, text, player: asyncio.create_task(
+                    _verify_receipt(room_, receipt, text, player)))
+        except game_mod.GameError as e:
+            return JSONResponse({"detail": e.message}, status_code=e.status)
+        return state
+
+
+@app.post("/game/{code}/voice")
+async def game_voice(code: str, authorization: str = Header("")):
+    """Recorded clips need a speech model this server does not ship."""
+    _member(authorization, code)
+    return JSONResponse(
+        {"detail": "Speech transcription is not available on this server — type your phrase instead."},
+        status_code=503)
+
+
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

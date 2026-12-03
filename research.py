@@ -88,7 +88,11 @@ def trawl_get(url: str, max_timeout: int = UA_TIMEOUT) -> str:
         return hit[1]
     with _TRAWL_SEM:
         try:
-            d = _post({"cmd": "request.get", "url": url, "maxTimeout": max_timeout})
+            # Trawl's maxTimeout only covers page load; a request queued behind a
+            # restarting browser can hang far longer than that. Cap our own socket
+            # wait so one slow fetch cannot eat the whole check's budget.
+            d = _post({"cmd": "request.get", "url": url, "maxTimeout": max_timeout},
+                      timeout=max(5, int(max_timeout / 1000) + 2))
         except Exception:
             return ""
     if d.get("status") != "ok":
@@ -121,6 +125,33 @@ def ddg_search(query: str, limit: int = 8) -> list[dict]:
         if "uddg=" in href:
             href = urllib.parse.unquote(href.split("uddg=")[1].split("&")[0])
         if not href.startswith("http"):
+            continue
+        title = re.sub(r"<[^>]+>", "", htmllib.unescape(title)).strip()
+        out.append({"url": href, "title": title[:140]})
+        if len(out) >= limit:
+            break
+    if out:
+        _SEARCH_CACHE[key] = (time.time(), out)
+        return out
+    return bing_search(query, limit)
+
+
+# DuckDuckGo rate-limits without warning: the page comes back 200 with no results.
+# Bing is the fallback because it answers in ~0.2 s and needs no key.
+def bing_search(query: str, limit: int = 8) -> list[dict]:
+    key = f"bing:{query}|{limit}"
+    hit = _SEARCH_CACHE.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1]
+    url = "https://www.bing.com/search?q=" + urllib.parse.quote_plus(query)
+    page = trawl_get(url, max_timeout=SEARCH_TIMEOUT_MS)
+    if not page:
+        return []
+    out = []
+    for m in re.finditer(r"<h2[^>]*>.*?<a[^>]*href=\"(https?://[^\"]+)\"[^>]*>(.*?)</a>",
+                         page, re.S):
+        href, title = m.group(1), m.group(2)
+        if any(x in href for x in ("bing.com", "microsoft.com/", "go.microsoft", "msn.com")):
             continue
         title = re.sub(r"<[^>]+>", "", htmllib.unescape(title)).strip()
         out.append({"url": href, "title": title[:140]})
