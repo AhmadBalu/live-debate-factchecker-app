@@ -359,6 +359,41 @@ def fast_claim(text: str):
     return None
 
 
+# ------------------------------------------------------------------ completeness gate
+# The ASR's "final" is a silence decision, not a sentence decision. A mid-turn
+# pause ("…as it is", "and then the") is not a claim. This gate runs before
+# extract() so a fragment never reaches the model: it is the lexical completeness
+# signal from the end-of-utterance literature (Atterer 2008, Maier 2017) reduced
+# to its cheapest form — a trailing-function-word check on the streaming text.
+
+_TRAILING_FRAGMENT = re.compile(
+    r"\b(and|but|or|if|because|so|that|which|when|while|as|then|than|the|a|an|of|"
+    r"to|in|on|for|with|about|at|by|from|into|over|under|between|after|before|"
+    r"during|without|through|against|like|such|also|not|just|very|more|most|is|"
+    r"are|was|were|has|have|had|will|would|could|should|can|may|might|must|do|"
+    r"does|did|said|told|says|who|whom|whose|what|where|how|why|as it|as it is|"
+    r"and then|and the|or the|but the|because the|that the|which the|the fact that|"
+    r"said that|told that|says that)\s*$", re.I)
+
+
+def is_fragment(text: str) -> bool:
+    """True = clearly an incomplete utterance; buffer it, do not fact-check yet.
+
+    Conservative: only *definitely* incomplete text is gated. Everything else
+    passes through to extract(), which still applies its own claim rules.
+    """
+    t = (text or "").strip().rstrip(".,;:!?")
+    if not t:
+        return True
+    if len(t) < 12:
+        return True                       # too short to carry a checkable proposition
+    if _collapse(t) != t:
+        return True                       # self-repeating / stutter ("…as it is …as it is")
+    if _TRAILING_FRAGMENT.search(t):
+        return True                       # ends mid-clause ("and then the", "he said that")
+    return False
+
+
 def plan_queries_fast(claim: str) -> list:
     """Two queries from the sentence itself: keywords, and figures + subject."""
     words = [w.strip(".,;:!?\"'()") for w in claim.split()]
@@ -695,6 +730,24 @@ def verify_claim(claim: str, deadline_s: float = 10.0, context: str = "") -> dic
             "confidence": 0.2,
             "explanation": "The claim starts with a reference to something not stated here "
                            "('they'), so there is no subject to check.",
+            "source_url": "",
+            "source_title": "",
+            "evidence": [],
+            "evidence_state": "none",
+            "domains": [],
+            "latency_s": 0.0,
+            "cost_usd": 0.0,
+        }
+
+    # A silence boundary is not a sentence boundary. If the transcript is still
+    # mid-clause ("and then the", "he said that"), there is nothing to check yet --
+    # spending a search on it is how fragments become confident wrong verdicts.
+    if is_fragment(claim):
+        return {
+            "verdict": "UNVERIFIED",
+            "confidence": 0.1,
+            "explanation": "That looks like an unfinished sentence, so it was not checked. "
+                           "Finish the thought and it will be verified.",
             "source_url": "",
             "source_title": "",
             "evidence": [],
