@@ -22,7 +22,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -331,6 +331,70 @@ async def presence(p: Presence):
         st["speakers"].values(), key=lambda s: s["name"]),
         "cross_talk": len(st["speakers"]) > 1})
     return {"ok": True, "speakers": len(st["speakers"])}
+
+
+def _split_utterances(text: str, max_chars: int = 240) -> list[str]:
+    """Break a transcript into the pieces a live mic would have produced.
+
+    A recorded clip arrives as one wall of text; the checker works on utterances, so
+    every sentence becomes its own segment (a live room gets one final result per
+    silence, which is roughly per sentence). Stray fragments are folded forward.
+    """
+    parts = re.split(r"(?<=[.!?])\s+", (text or "").strip())
+    out: list[str] = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if out and len(out[-1]) < 25:
+            out[-1] = (out[-1] + " " + p).strip()
+            continue
+        while len(p) > max_chars:
+            cut = p.rfind(" ", 0, max_chars)
+            cut = cut if cut > 40 else max_chars
+            out.append(p[:cut].strip())
+            p = p[cut:].strip()
+        if p:
+            out.append(p)
+    return [o for o in out if len(o) >= 12]
+
+
+@app.post("/api/audio/{rid}")
+async def audio_upload(rid: str, file: UploadFile = File(...)):
+    """Temporary testing hook: run a recorded clip through the same checks as live speech.
+
+    No microphone, no browser speech API -- upload a file, it is transcribed and then
+    fed through /api/utterance chunk by chunk, exactly as if it had been spoken.
+    """
+    room_id = (rid or "debate").strip()[:64]
+    raw = await file.read()
+    if len(raw) < 2_000:
+        return JSONResponse({"ok": False, "error": "file is empty or too short"}, status_code=400)
+    if len(raw) > 25 * 1024 * 1024:
+        return JSONResponse({"ok": False, "error": "file is over 25 MB"}, status_code=413)
+
+    loop = asyncio.get_running_loop()
+    try:
+        text = await loop.run_in_executor(None, lambda: speech.transcribe(raw))
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": "transcription failed: " + str(e)[:160]},
+                            status_code=502)
+    text = (text or "").strip()
+    if not text:
+        return JSONResponse({"ok": False, "error": "no speech found in that file"},
+                            status_code=422)
+
+    chunks = _split_utterances(text)
+    claims = 0
+    context = ""
+    for ch in chunks:
+        res = await utterance(Utterance(room=room_id, speaker="", text=ch, context=context))
+        if isinstance(res, dict):
+            claims += int(res.get("claims") or 0)
+        context = (context + " " + ch)[-600:]
+        await asyncio.sleep(0.25)   # let the room breathe, same feel as live speech
+
+    return {"ok": True, "transcript": text, "utterances": len(chunks), "claims": claims}
 
 
 @app.post("/api/utterance")

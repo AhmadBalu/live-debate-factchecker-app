@@ -60,6 +60,13 @@
       <input type="text" id="manual" placeholder="Or type a statement and press Enter…" autocomplete="off"/>
       <button class="btn" id="manualBtn">Check</button>
     </div>
+    <div class="audio-test" id="audioTest">
+      <label class="btn ghost" for="audioFile" style="cursor:pointer">
+        ⬆ Upload audio (test)
+      </label>
+      <input type="file" id="audioFile" accept="audio/*,video/mp4,video/webm" style="display:none"/>
+      <span class="hint" id="audioStatus">Runs a recorded clip through the checks. Temporary.</span>
+    </div>
     <div class="asrnote" id="asrNote">Speech recognition starts on the microphone button.</div>
     <div class="statusline" id="statusline">
       <span>segments <b>0</b></span><span class="sep"></span>
@@ -465,6 +472,33 @@ function applyMic(){
 
 /* --------------------------------------------------------------- controls */
 document.getElementById("micBtn").onclick = () => micOn ? stopMic() : startMic();
+
+// Temporary testing hook: upload a clip instead of speaking into the mic.
+(() => {
+  const input = document.getElementById("audioFile");
+  const status = document.getElementById("audioStatus");
+  if (!input) return;
+  input.addEventListener("change", async ev => {
+    const f = ev.target.files && ev.target.files[0];
+    if (!f) return;
+    const rid = (location.pathname.split("/")[2] || "debate");
+    status.textContent = `Transcribing ${f.name} (${(f.size/1024/1024).toFixed(1)} MB)…`;
+    const fd = new FormData();
+    fd.append("file", f, f.name);
+    try {
+      const r = await fetch(`/api/audio/${encodeURIComponent(rid)}`, {method: "POST", body: fd});
+      const j = await r.json();
+      if (j.ok) {
+        status.textContent = `${j.claims} claim(s) from ${j.utterances} segment(s): “${(j.transcript||"").slice(0,120)}…”`;
+      } else {
+        status.textContent = "Failed: " + (j.error || r.status);
+      }
+    } catch (err) {
+      status.textContent = "Upload failed: " + err.message;
+    }
+    ev.target.value = "";
+  });
+})();
 
 document.getElementById("manualBtn").onclick = () => {
   const el = document.getElementById("manual");
