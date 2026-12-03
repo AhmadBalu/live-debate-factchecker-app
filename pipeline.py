@@ -345,6 +345,8 @@ def fast_claim(text: str):
         return False
     if _DIRECTIVE.match(t):
         return False
+    if _GREETING_PREFIX.match(t):
+        return None                       # claim buried in filler: let the model strip it
     if re.match(r"^(i|we|my|our|me)\b", low) and not re.search(r"\d", t):
         return False                       # first-person narrative
     # long, rambling or self-repeating speech needs the model's compression, so a
@@ -527,6 +529,19 @@ _VAGUE_NUMBER = re.compile(
 _DIRECTIVE = re.compile(
     r"^(listen|look|watch|check|read|search|google|go|see|imagine|consider|"
     r"remember|note|ask|tell|let me|i want you|you should|you need to)\b", re.I)
+
+# A greeting or self-introduction before the actual claim. The fast path must not
+# fire on these: "Hello my name is Ahmed and today we are going to talk about how
+# Saudi Arabia is now the capital of India" is a claim buried in filler, and the
+# model is the thing that strips the filler and finds "Saudi Arabia is now the
+# capital of India". Routing it to the model is the fix for searching the greeting.
+_GREETING_PREFIX = re.compile(
+    r"^(hello|hi|hey|good\s+(morning|afternoon|evening)|welcome|thanks|thank\s+you|"
+    r"my\s+name\s+is|i\s+am|i'm|im\s+|today\s+(we|i)\s+(are|am|will|want|would|going)|"
+    r"we\s+are\s+going\s+to\s+talk\s+about|i\s+am\s+going\s+to\s+talk\s+about|"
+    r"we\s+will\s+talk\s+about|i\s+want\s+to\s+talk\s+about|let's\s+talk\s+about|"
+    r"lets\s+talk\s+about|as\s+i\s+was\s+saying|today\s+we\s+are\s+going\s+to|"
+    r"we\s+are\s+going\s+to|i\s+am\s+going\s+to|we\s+will\s+be\s+talking\s+about)\b", re.I)
 
 
 def extract(text: str, context: str = "") -> tuple:
@@ -758,6 +773,14 @@ def verify_claim(claim: str, deadline_s: float = 10.0, context: str = "") -> dic
         }
     started = time.time()
     cost = 0.0
+    # A greeting or self-introduction buries the claim ("Hello my name is Ahmed and
+    # today we are going to talk about how Saudi Arabia is now the capital of India").
+    # Searching the whole sentence is how the greeting ends up in the query; extract
+    # the checkable claim first and verify that instead.
+    if _GREETING_PREFIX.match((claim or "").strip()):
+        _extracted = extract_claims(claim, context)
+        if _extracted:
+            claim = _extracted[0]["claim"]
     # rules first: building two queries from the sentence costs microseconds, while
     # asking the model costs ~0.9 s on every single check
     queries = plan_queries_fast(claim)
