@@ -14,7 +14,8 @@ import time
 import uuid
 from typing import Any
 
-TURN_SECONDS = 60
+TURN_SECONDS = 90          # default; the host can change it in the lobby
+TURN_CHOICES = (45, 90, 150)
 MAX_SEATS = 4
 ROOM_TTL = 6 * 3600          # a room nobody touches for six hours is forgotten
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no I/O/0/1 — read aloud
@@ -68,6 +69,7 @@ class Room:
         self.turn: dict | None = None
         self.updated = time.time()
         self.turn_seq = 0
+        self.turn_seconds = TURN_SECONDS
         owner = Player(owner_name or "Host", seat=0)
         owner.team = "A"
         self.players[owner.id] = owner
@@ -120,7 +122,7 @@ class Room:
         nxt = seated[(idx[0] + 1) % len(seated)] if idx else seated[0]
         self.turn = {
             "id": f"t{self.turn_seq}", "player": p.id,
-            "endsAt": int((time.time() + TURN_SECONDS) * 1000),
+            "endsAt": int((time.time() + self.turn_seconds) * 1000),
             "next": nxt.id, "phrases": [],
         }
 
@@ -140,7 +142,15 @@ class Room:
         if check_current and cur:
             self._close_turn(cur)
         ids = [p.id for p in seated]
-        nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0]
+        # a player who closed their laptop must not hold the room hostage
+        online = [p.id for p in seated if time.time() - p.last_seen < 20]
+        pool = online or ids
+        if cur in pool and len(pool) > 1:
+            nxt = pool[(pool.index(cur) + 1) % len(pool)]
+        elif cur in pool:
+            nxt = cur
+        else:
+            nxt = pool[(ids.index(cur) + 1) % len(ids)] if cur in ids else pool[0]
         self._begin_turn(self.players[nxt])
 
     def _close_turn(self, pid: str) -> None:
@@ -164,6 +174,7 @@ class Room:
         return {
             "code": self.code, "name": self.name, "theme": self.theme,
             "mode": self.mode, "phase": self.phase, "owner": self.owner,
+            "turnSeconds": self.turn_seconds,
             "now": int(time.time() * 1000),
             "players": [p.public() for p in self.players.values()],
             "turn": self.turn if self.phase == "live" else None,
@@ -261,6 +272,20 @@ def apply_action(room: Room, me: Player, action: str, body: dict,
             raise GameError("Only the host can move players.", 403)
         target = room.player(body.get("target", ""))
         target.team = "B" if body.get("value") == "B" else "A"
+        return room.state(me)
+
+    if action == "turnLength":
+        if not host:
+            raise GameError("Only the host can change the turn length.", 403)
+        if room.phase != "lobby":
+            raise GameError("Turn length is fixed once the debate starts.")
+        try:
+            value = int(body.get("value"))
+        except (TypeError, ValueError):
+            raise GameError("Pick 45, 90 or 150 seconds.")
+        if value not in TURN_CHOICES:
+            raise GameError("Pick 45, 90 or 150 seconds.")
+        room.turn_seconds = value
         return room.state(me)
 
     if action == "theme":

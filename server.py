@@ -22,12 +22,13 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import pipeline
+import speech
 
 STATIC = Path(__file__).parent / "static"
 app = FastAPI(title="Live Debate Fact Checker")
@@ -540,7 +541,7 @@ async def game_config():
         "publicBaseUrl": "",          # blank: the client falls back to its origin
         "wifiBaseUrl": "",
         "httpsTestUrl": "",
-        "localVoice": False,          # no server-side speech model: typed + Web Speech
+        "localVoice": True,           # clips are transcribed server-side (speech.py)
         "verificationReady": True,
         "guestGateway": False,
     }
@@ -598,12 +599,38 @@ async def game_act(code: str, a: GameAct, authorization: str = Header("")):
 
 
 @app.post("/game/{code}/voice")
-async def game_voice(code: str, authorization: str = Header("")):
-    """Recorded clips need a speech model this server does not ship."""
-    _member(authorization, code)
-    return JSONResponse(
-        {"detail": "Speech transcription is not available on this server — type your phrase instead."},
-        status_code=503)
+async def game_voice(code: str, request: Request,
+                     turn: str = "", clip: str = "",
+                     authorization: str = Header("")):
+    """A recorded phrase: transcribe it, then treat it as a typed phrase.
+
+    Phones (above all iPhones) have no Web Speech API, but they do have
+    MediaRecorder — so the microphone works on stage by sending audio here.
+    """
+    room_, me = _member(authorization, code)
+    raw = await request.body()
+    if not raw:
+        return JSONResponse({"detail": "No audio was sent."}, status_code=400)
+    try:
+        text = await asyncio.get_running_loop().run_in_executor(
+            None, speech.transcribe, raw)
+    except speech.SpeechError as e:
+        return JSONResponse({"detail": str(e)}, status_code=422)
+
+    phrase_id = (clip or uuid.uuid4().hex)[:64]
+    if not turn:                      # mic test in the lobby
+        return {"text": text}
+
+    async with game_mod.REGISTRY.lock:
+        try:
+            state = game_mod.apply_action(
+                room_, me, "phrase",
+                {"value": text, "turn": turn, "phraseId": phrase_id},
+                lambda receipt, txt, player: asyncio.create_task(
+                    _verify_receipt(room_, receipt, txt, player)))
+        except game_mod.GameError as e:
+            return JSONResponse({"detail": e.message, "text": text}, status_code=e.status)
+    return {"text": text, "phraseId": phrase_id, "state": state}
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

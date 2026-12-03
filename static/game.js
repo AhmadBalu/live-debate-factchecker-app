@@ -178,9 +178,13 @@ function lobbyAside() {
 function hostLobby() {
   const players=seats(), teams=state.mode==='teams';
   const valid=players.length>=2 && (!teams || new Set(players.map(p=>p.team)).size===2);
+  const seconds=state.turnSeconds||90;
   return '<section class="panel setup-controls"><div class="mode-picker controls"><strong>Mode</strong>'+
     ['solo','teams'].map(value=>button('mode',value==='solo'?'Free-for-all':'Teams',value===state.mode?'selected':'secondary','data-value="'+value+'" aria-pressed="'+(value===state.mode)+'"')).join('')+
     '<span class="badge">'+state.players.filter(p=>p.seat==null).length+' watching</span>'+button('start','Start debate','primary',valid?'':'disabled')+'</div>'+
+    '<div class="mode-picker controls"><strong>Turn length</strong>'+
+    [45,90,150].map(v=>button('turnLength',(v<60?v+' sec':Math.round(v/60*10)/10+' min'),seconds===v?'selected':'secondary','data-value="'+v+'" aria-pressed="'+(seconds===v)+'"')).join('')+
+    '</div>'+
     (config.verificationReady === false?'<p class="status">Practice room · Speech and turns are on. Add a server API key for fact checks.</p>':'')+
     (teams && !valid?'<p class="status">Seat at least one player on each team to start.</p>':'')+
     '<details class="seat-settings"><summary>Manage seats and theme</summary>'+themePicker('theme')+players.map(p=>'<div class="request-row"><strong>'+visibleName(p)+'</strong>'+
@@ -230,6 +234,7 @@ function timeLabel() { const s=remaining();return Math.floor(s/60)+':'+String(s%
 function clockTick() {
   if(state?.phase!=='live')return;
   document.querySelectorAll('[data-clock]').forEach(el=>el.textContent=timeLabel());
+  document.querySelectorAll('.turn-title').forEach(el=>el.classList.toggle('soon',remaining()<=10));
   if(remaining()<=2 && holdActive && capturePhase==='recording')stopCapture(true);
   if(remaining()===0 && activeCapture?.mode==='turn')stopCapture(false);
   if(state.turn?.player===identity?.id){
@@ -354,8 +359,14 @@ function draw() {
     replace('room-controls',(mobile && host()?button('menu','Invite players','secondary'):'')+(host()?hostLobby():''));
   } else if(state.phase==='live') {
     replace('player-console',liveConsole(),[identity.id,state.turn?.id,typedOnly,inputMode,config.localVoice].join('-'));
-    receipt=chooseReceipt();
-    replace('room-aside','<div class="receipt-board" aria-live="polite" aria-atomic="true">'+receiptCard(receipt,mobile)+'</div>',receiptKey(receipt));
+    // A checking receipt used to be replaced by the next one ~5 s later, so a fact
+    // disappeared before it was verified. Keep the last three, newest first.
+    const stack=(state.receipts||[]).slice(-3).reverse();
+    receipt=stack[0];
+    replace('room-aside', stack.length
+      ? stack.map((r,idx)=>'<div class="receipt-board'+(idx?' older':'')+(r.status==='checking'?' checking':'')+'">'+receiptCard(r,mobile)+'</div>').join('')
+      : '<div class="receipt-board">'+receiptCard(null,mobile)+'</div>',
+      stack.map(receiptKey).join('|')||'empty');
     replace('room-controls',endControls()+button('history',showFullHistory?'Hide receipts':'All receipts','secondary')+(showFullHistory?renderHistory():''));
     replace('personal-extras',(mobile?'':voteBox())+scores());
     replace('front-vote',mobile?voteBox():'');

@@ -387,3 +387,17 @@ h1,h2,.room-header h1 {letter-spacing:-.025em;line-height:1.12;overflow-wrap:any
 .receipt-more summary{display:flex;align-items:center;min-height:44px;color:var(--pine);font-weight:700}
 .receipt-more summary::after{content:'⌄';margin-left:6px}
 .receipt-more[open] summary::after{transform:rotate(180deg)}
+
+/* ---- polish: stacked receipts, turn clock, phone support ---- */
+.room-aside {max-height:calc(100vh - 150px); overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin}
+.receipt-board + .receipt-board {margin-top:14px}
+.receipt-board.older {opacity:.74; transform:scale(.975); transform-origin:top center; transition:opacity .25s,transform .25s}
+.receipt-board.older:hover {opacity:.95; transform:scale(1)}
+.receipt-board.checking .receipt {animation:receiptPulse 1.6s ease-in-out infinite}
+@keyframes receiptPulse {0%,100% {box-shadow:inset 0 0 0 2px #ddd0a8} 50% {box-shadow:inset 0 0 0 2px #f2c14e}}
+.turn-title {display:flex; align-items:baseline; justify-content:space-between; gap:12px}
+.turn-title time {font-variant-numeric:tabular-nums; font-weight:800; font-size:clamp(1.5rem,3.2vw,2.4rem); letter-spacing:-.02em}
+.turn-title.soon time {color:#fb7185; animation:clockPulse .9s ease-in-out infinite}
+@keyframes clockPulse {50% {opacity:.45}}
+.mode-picker {flex-wrap:wrap; gap:6px; margin:8px 0}
+.mode-picker strong {font-size:.78rem; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); min-width:96px}
