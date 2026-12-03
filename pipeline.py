@@ -204,6 +204,11 @@ Reply with JSON only:
 EVIDENCE_PROMPT = """Decide whether this claim is supported by the evidence below.
 Use ONLY the evidence. Do not add facts from memory.
 
+Never supply a name, number or fact that is absent from the evidence, even if you are
+sure of it. If the evidence does not state the names in the claim, you cannot say what
+the correct names are -- the verdict is then UNVERIFIED, never REFUTED. A refutation
+must quote the passage that contradicts the claim.
+
 Wording around the claim: "{context}"
 
 Claim: "{claim}"
@@ -217,6 +222,20 @@ different meaning is NOT evidence either way. Examples: "blow up" meaning inflat
 explode), "shot" meaning a photograph (not gunfire), "capital" meaning a city (not money),
 "arrest" meaning stop (not detain). If the only matching evidence uses a different sense,
 the verdict is UNVERIFIED.
+
+NAME SPELLINGS: the claim comes from speech recognition, so proper nouns are often
+spelled phonetically wrong -- "Sidwell" for Sidhwa, "Iran Galaria" for Irfan Galaria,
+"Palmer" for Perlmutter, "Rafah" for Rafa. If the evidence names the same person, place
+or organisation with a similar-sounding spelling, that IS the same thing: SUPPORT the
+claim's substance and say which spelling the evidence uses. Never REFUTE on a spelling
+difference alone, and never REFUTE an otherwise correct statement because a name was
+garbled in transcription.
+
+A LIST OF NAMES is where transcription fails hardest. If the claim names several people
+and the evidence names the same number of people in the same role and place, and most of
+those names match by sound, the claim is SUPPORTED: the rest is a transcription error,
+not a factual error. Say which names differed. REFUTE a name list only when the evidence
+names a different number of people, or people in a different role.
 
 If the claim refers to "they/this/it" and the wording around it does not say who or what,
 the claim cannot be checked: verdict UNVERIFIED.
@@ -746,6 +765,36 @@ def _online_fallback(claim: str) -> dict:
             "cost_usd": float((data.get("usage") or {}).get("cost", 0.0))}
 
 
+# Sentence-initial capitals and verdict vocabulary are not names.
+_NAME_STOP = {"the", "a", "an", "this", "that", "these", "those", "it", "they", "there",
+              "evidence", "sources", "source", "supported", "refuted", "unverified",
+              "conflicting", "however", "but", "so", "while", "although", "if", "in",
+              "on", "at", "for", "and", "or", "because", "according", "no", "not",
+              "one", "two", "three", "both", "each", "its", "their", "his", "her"}
+
+
+def _names_outside_evidence(explanation: str, evidence: list, claim: str) -> list:
+    """Proper nouns the explanation asserts that appear nowhere in what we fetched.
+
+    The verifier answered a question about three doctors by naming "Thaer Ahmad,
+    Feroze Sidhwa and Mark Perlmutter" from memory -- none of those names was in the
+    evidence -- and used them to refute a claim that was actually true. A hallucinated
+    refutation is the worst thing this system can print, so a refutation resting on
+    names we never fetched is withdrawn.
+    """
+    blob = " ".join(
+        ((e.get("url") or "") + " " + (e.get("title") or "") + " "
+         + (e.get("text") or e.get("passage") or "")) for e in (evidence or [])).lower()
+    claim_low = (claim or "").lower()
+    bad = []
+    for n in set(re.findall(r"\b[A-Z][a-zA-Z'\-]{2,}\b", explanation or "")):
+        low = n.lower()
+        if low in _NAME_STOP or low in claim_low or low in blob:
+            continue
+        bad.append(n)
+    return bad
+
+
 def _best_citation(evidence: list, explanation: str, claim: str) -> dict:
     """Pick the page that actually carries the reasoning, not the model's index.
 
@@ -990,6 +1039,16 @@ def verify_claim(claim: str, deadline_s: float = 10.0, context: str = "") -> dic
     # bundle: four weak pages used to satisfy a "best authority" check while the
     # citation itself was a blog. If the cited page is weak, one encyclopedic retry,
     # then the honest answer is UNVERIFIED.
+    # Only for claims that actually list people: otherwise ordinary sentence-opening
+    # capitals look like invented names and the guard cancels valid refutations.
+    _is_name_list = len(re.findall(r"\b(?:Dr|Mr|Mrs|Ms|Prof)\.?\s+[A-Z]", claim or "")) >= 2
+    if verdict == "REFUTED" and _is_name_list:
+        _invented = _names_outside_evidence(expl, evidence, claim)
+        if len(_invented) >= 2:
+            verdict = "UNVERIFIED"
+            expl = (expl + " (The names it cites do not appear in the sources that were "
+                            "found, so this was not scored as a refutation.)").strip()
+
     _need_better = (verdict in ("SUPPORTED", "REFUTED")
                     and research._authority(cited.get("url") or "") < 5)
     if _need_better:
