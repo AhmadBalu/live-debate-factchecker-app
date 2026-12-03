@@ -14,6 +14,7 @@ rather than raising.
 from __future__ import annotations
 
 import html as htmllib
+import base64
 import json
 import math
 import re
@@ -140,6 +141,22 @@ def ddg_search(query: str, limit: int = 8) -> list[dict]:
     return bing_search(query, limit)
 
 
+# Bing wraps every result in a redirect (bing.com/ck/a?...&u=a1<base64>), and the old
+# parser skipped anything containing "bing.com" -- so the fallback returned zero
+# results for every query and silently did nothing when DuckDuckGo rate-limited.
+def _bing_target(href: str) -> str:
+    m = re.search(r"[?&](?:amp;)?u=a1([A-Za-z0-9_\-=]+)", href)
+    if not m:
+        return href if href.startswith("http") and "bing.com" not in href else ""
+    b = m.group(1).replace("-", "+").replace("_", "/")
+    b += "=" * (-len(b) % 4)
+    try:
+        out = base64.urlsafe_b64decode(b).decode("utf-8", "replace")
+    except Exception:
+        return ""
+    return out if out.startswith("http") else ""
+
+
 # DuckDuckGo rate-limits without warning: the page comes back 200 with no results.
 # Bing is the fallback because it answers in ~0.2 s and needs no key.
 def bing_search(query: str, limit: int = 8) -> list[dict]:
@@ -154,7 +171,10 @@ def bing_search(query: str, limit: int = 8) -> list[dict]:
     out = []
     for m in re.finditer(r"<h2[^>]*>.*?<a[^>]*href=\"(https?://[^\"]+)\"[^>]*>(.*?)</a>",
                          page, re.S):
-        href, title = m.group(1), m.group(2)
+        href = _bing_target(htmllib.unescape(m.group(1)))
+        if not href:
+            continue
+        title = m.group(2)
         if any(x in href for x in ("bing.com", "microsoft.com/", "go.microsoft", "msn.com")):
             continue
         title = re.sub(r"<[^>]+>", "", htmllib.unescape(title)).strip()
