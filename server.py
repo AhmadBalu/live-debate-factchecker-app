@@ -546,6 +546,11 @@ async def _verify_receipt(room_: "game_mod.Room", receipt: dict, text: str,
         player.points += 1
 
 
+@app.get("/presentation")
+async def presentation():
+    return FileResponse(STATIC / "presentation.html")
+
+
 @app.get("/studio")
 async def studio():
     return FileResponse(STATIC / "game.html")
