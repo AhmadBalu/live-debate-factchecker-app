@@ -192,3 +192,7 @@ voting and fact points. It is served by `game.py` (in-memory rooms) through the
 Voice recording needs a transcription model that is not shipped here; typed turns and
 the browser's own speech recognition work. Rooms live in memory and expire after six
 hours, so a restart clears them.
+
+## Contributors
+
+[Fouad (@mbakri-1)](https://github.com/mbakri-1) designed and implemented the Mic Check! game UI, including the themed lobby, animated TV and microphones, phone turn controls, and fact receipt layout.
